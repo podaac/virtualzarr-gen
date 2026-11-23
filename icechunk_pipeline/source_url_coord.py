@@ -208,41 +208,85 @@ def reconcile_source_urls(session, new_map, concat_dim="time"):
         logger.warning("source_url: %d step(s) have no known URL: %s",
                        n_missing, missing_vals)
 
-    # Write incrementally. The array is chunked (1,) -- one chunk per step -- so
-    # rewriting the whole array (arr[:] = urls) would emit a fresh chunk object
-    # for every step on every commit, and Icechunk retains them all in history:
-    # storage then grows with appends x current-size. Instead we touch only the
-    # indices that actually change (new tail + any reprocessed step whose URL
-    # differs), leaving unchanged steps' existing chunks in place.
-    if SOURCE_URL_VAR in array_names:
-        arr = root[SOURCE_URL_VAR]
+    n_written = _write_aligned_array(root, SOURCE_URL_VAR, urls, concat_dim, _STRING_DTYPE)
+
+    logger.info("source_url reconciled: %d step(s), %d newly supplied, %d unknown, "
+                "%d chunk(s) written", n, len(new_map), n_missing, n_written)
+    return {"n_steps": n, "n_supplied": len(new_map), "n_missing": n_missing,
+            "n_written": n_written}
+
+
+def _write_aligned_array(root, name, values, concat_dim, dtype, attributes=None):
+    """Write a 1-D, chunk-size-1 array along ``concat_dim``, touching only changes.
+
+    Rewriting the whole array (arr[:] = values) would emit a fresh chunk object
+    for every step on every commit, and Icechunk keeps them all in history, so
+    storage would grow with appends x current size. Only the indices that
+    change (the new tail plus any step whose value differs) are written; the
+    other steps keep their existing chunks. Returns the number of chunks written.
+    """
+    values = np.asarray(values, dtype=dtype)
+    n = int(values.size)
+    if name in [array_name for array_name, _ in root.arrays()]:
+        arr = root[name]
         old_n = int(arr.shape[0])
-        old_vals = np.asarray(arr[:]) if old_n else np.array([], dtype=_STRING_DTYPE)
+        old_vals = np.asarray(arr[:]) if old_n else np.array([], dtype=dtype)
         if old_n != n:
             arr.resize((n,))
 
         n_written = 0
         overlap = min(old_n, n)
         if overlap:
-            changed = np.nonzero(old_vals[:overlap] != urls[:overlap])[0]
+            changed = np.nonzero(old_vals[:overlap] != values[:overlap])[0]
             for i in changed:
-                arr[int(i)] = urls[int(i)]
+                arr[int(i)] = values[int(i)]
             n_written += int(changed.size)
         if n > old_n:
-            arr[old_n:] = urls[old_n:]  # new tail, one write of only the new chunks
+            arr[old_n:] = values[old_n:]  # new tail, one write of only the new chunks
             n_written += n - old_n
-    else:
-        arr = root.create_array(
-            SOURCE_URL_VAR, shape=(n,), chunks=(1,),
-            dtype=_STRING_DTYPE, dimension_names=(concat_dim,),
-        )
-        arr[:] = urls
-        n_written = n
+        return n_written
 
-    logger.info("source_url reconciled: %d step(s), %d newly supplied, %d unknown, "
-                "%d chunk(s) written", n, len(new_map), n_missing, n_written)
-    return {"n_steps": n, "n_supplied": len(new_map), "n_missing": n_missing,
-            "n_written": n_written}
+    arr = root.create_array(
+        name, shape=(n,), chunks=(1,), dtype=dtype,
+        dimension_names=(concat_dim,), attributes=attributes or {},
+    )
+    arr[:] = values
+    return n
+
+
+def reconcile_granule_coords(session, spec, concat_dim="time"):
+    """Rebuild per-step coordinates that are derived from each step's source_url.
+
+    ``spec`` comes from ``collection_config.GRANULE_COORD_SPECS``:
+    ``{"fn": url -> {name: value}, "vars": {name: (dtype, attrs)}}``. Call after
+    :func:`reconcile_source_urls`, so every step on the axis has a URL. Each
+    coordinate is written chunk-size-1 along ``concat_dim``, so later inserts
+    and deletes shift it with the data.
+
+    Raises ``ValueError`` if any step has no known URL. Writing a partial array
+    would leave the coordinate misaligned with the axis, so failing keeps the
+    session uncommitted.
+    """
+    root = zarr.open_group(session.store, mode="a")
+    axis = np.asarray(root[concat_dim][:])
+    url_by_step = read_source_url_map(session.store, concat_dim)
+    urls = [url_by_step.get(_key(t), "") for t in axis]
+    missing = [axis[i].item() for i, u in enumerate(urls) if not u]
+    if missing:
+        raise ValueError(
+            f"Cannot derive granule coordinates: {len(missing)} step(s) on "
+            f"'{concat_dim}' have no source_url: {missing[:10]}"
+        )
+
+    rows = [spec["fn"](u) for u in urls]
+    summary = {}
+    for name, (dtype, attrs) in spec["vars"].items():
+        summary[name] = _write_aligned_array(
+            root, name, [row[name] for row in rows], concat_dim, dtype, attrs,
+        )
+    logger.info("granule coords reconciled over %d step(s); chunks written: %s",
+                axis.size, summary)
+    return summary
 
 
 def source_urls_for_values(store, values, concat_dim="time"):

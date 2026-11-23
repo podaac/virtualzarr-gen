@@ -16,6 +16,13 @@ Usage:
         --store-prefix virtual_collections/MUR25-JPL-L4-GLOB-v04.2/MUR25-JPL-L4-GLOB-v04.2_icechunk_v2.s3/ \
         --granules s3://bucket/path/to/granule1.nc s3://bucket/path/to/granule2.nc \
         --concat-dim time
+
+    # Use a collection's settings from podaac/collection_config.py (concat dim,
+    # parser, preprocess, derived coords). --store-prefix defaults to its S3 store.
+    python append_granules.py \
+        --store-bucket podaac-sit-services-cloud-optimizer \
+        --collection SWOT_L2_LR_SSH_EXPERT_D \
+        --granule-file new_granules.txt
 """
 
 import argparse
@@ -31,15 +38,24 @@ import xarray as xr
 from obstore.auth.earthdata import NasaEarthdataCredentialProvider
 from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
-from virtualizarr.parsers import HDFParser
 import virtualizarr as vz
 
 from icechunk_pipeline.icechunk_append import read_store_coordinate, build_write_plan, apply_write_plan
 from icechunk_pipeline.source_url_coord import (
     url_map_from_granules,
     retire_moved_urls,
+    reconcile_granule_coords,
     reconcile_source_urls,
     read_source_url_map,
+)
+from podaac.collection_config import (
+    PREPROCESS_FUNCTIONS,
+    credentials_endpoint_for_bucket,
+    get_collection_config,
+    get_granule_coord_spec,
+    get_preprocess_fn,
+    get_store_prefix_s3,
+    virtual_open_kwargs,
 )
 
 
@@ -80,10 +96,16 @@ def open_repo_s3(bucket, prefix, vcc_bucket):
 
 
 def build_vds(data_urls, auth, preprocess=None, concat_dim="time",
-              data_vars="minimal", coords="minimal"):
+              data_vars="minimal", coords="minimal", open_kwargs=None):
+    """Build a VDS from S3 granule URLs.
+
+    ``open_kwargs`` (collection_config.virtual_open_kwargs) sets the parser,
+    loadable_variables and combine_attrs. Defaults to a plain HDFParser.
+    """
     parsed_url = urlparse(data_urls[0])
     bucket = parsed_url.netloc
-    credentials_endpoint = "https://archive.podaac.earthdata.nasa.gov/s3credentials"
+    # Follows the source bucket's archive host (SWOT buckets differ).
+    credentials_endpoint = credentials_endpoint_for_bucket(bucket)
 
     s3_store = S3Store(
         bucket=bucket,
@@ -99,7 +121,6 @@ def build_vds(data_urls, auth, preprocess=None, concat_dim="time",
     mfdataset_kwargs = dict(
         urls=data_urls,
         registry=registry,
-        parser=HDFParser(),
         decode_times=False,
         parallel="dask",
         combine="nested",
@@ -107,7 +128,7 @@ def build_vds(data_urls, auth, preprocess=None, concat_dim="time",
         data_vars=data_vars,
         coords=coords,
         compat="override",
-        combine_attrs="override",
+        **(open_kwargs or virtual_open_kwargs({})),
     )
     if preprocess:
         mfdataset_kwargs["preprocess"] = preprocess
@@ -127,15 +148,23 @@ def main():
     )
 
     parser.add_argument("--store-bucket", type=str, required=True, help="S3 bucket containing the icechunk store")
-    parser.add_argument("--store-prefix", type=str, required=True, help="S3 prefix for the icechunk store")
+    parser.add_argument("--store-prefix", type=str, default=None,
+                        help="S3 prefix for the icechunk store (default: the --collection S3 store)")
+    parser.add_argument("--collection", type=str, default=None,
+                        help="Use this collection's settings from collection_config; "
+                             "explicit --concat-dim/--data-vars/--coords/--preprocess win")
 
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument("--granule-file", type=str, help="File containing S3 URLs of granules to append (one per line)")
     input_group.add_argument("--granules", nargs="+", help="S3 URLs of granules to append")
 
-    parser.add_argument("--concat-dim", default="time", help="Dimension to append along (default: time)")
-    parser.add_argument("--data-vars", default="minimal", help="Data vars strategy (default: minimal)")
-    parser.add_argument("--coords", default="minimal", choices=["minimal", "all"], help="Coords strategy")
+    parser.add_argument("--concat-dim", default=None, help="Dimension to append along (default: collection or time)")
+    parser.add_argument("--data-vars", default=None,
+                        help="Data vars strategy: minimal, all, or comma-separated names (default: collection or minimal)")
+    parser.add_argument("--coords", default=None,
+                        help="Coords strategy: minimal, all, or comma-separated names (default: collection or minimal)")
+    parser.add_argument("--preprocess", default=None, choices=list(PREPROCESS_FUNCTIONS.keys()),
+                        help="Per-granule preprocess function (default: collection or none)")
     parser.add_argument("--cpu-count", type=int, default=8, help="Number of Dask workers")
     parser.add_argument("--memory-limit", default="4GB", help="Memory limit per Dask worker")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
@@ -143,6 +172,25 @@ def main():
 
     args = parser.parse_args()
     setup_logging(args.debug)
+
+    # Collection config supplies defaults; explicit CLI flags win. Without
+    # --collection this is the built-in default config (time / minimal).
+    config = get_collection_config(args.collection) if args.collection else get_collection_config("")
+    for name in ("concat_dim", "data_vars", "coords", "preprocess"):
+        value = getattr(args, name)
+        if value is not None:
+            if name in ("data_vars", "coords") and value not in ("minimal", "all"):
+                value = [v.strip() for v in value.split(",")]
+            config[name] = value
+    if args.store_prefix is None:
+        if not args.collection:
+            parser.error("--store-prefix is required unless --collection is given")
+        args.store_prefix = get_store_prefix_s3(args.collection)
+    concat_dim = config["concat_dim"]
+    data_vars, coords = config["data_vars"], config["coords"]
+    preprocess_fn = get_preprocess_fn(config)
+    open_kwargs = virtual_open_kwargs(config)
+    granule_coord_spec = get_granule_coord_spec(config)
 
     granule_urls = load_granule_urls(args.granule_file, args.granules)
     if not granule_urls:
@@ -181,9 +229,11 @@ def main():
         vds, source_bucket = build_vds(
             granule_urls,
             auth,
-            concat_dim=args.concat_dim,
-            data_vars=args.data_vars,
-            coords=args.coords,
+            preprocess=preprocess_fn,
+            concat_dim=concat_dim,
+            data_vars=data_vars,
+            coords=coords,
+            open_kwargs=open_kwargs,
         )
         logging.info("New VDS shape: %s", dict(vds.sizes))
         logging.info("New VDS:\n%s", vds)
@@ -196,21 +246,24 @@ def main():
 
         # Map each incoming granule URL to its (encoded) concat-dim value. The
         # URL is the stable identity across reprocessing; the time can change.
+        def _build_vds_fn(urls, a, **kw):
+            return build_vds(urls, a, preprocess=preprocess_fn, open_kwargs=open_kwargs, **kw)
+
         url_map = url_map_from_granules(
-            granule_urls, auth, concat_dim=args.concat_dim,
-            data_vars=args.data_vars, coords=args.coords,
+            granule_urls, auth, concat_dim=concat_dim,
+            build_vds_fn=_build_vds_fn, data_vars=data_vars, coords=coords,
         )
 
-        existing = read_store_coordinate(session.store, args.concat_dim)
+        existing = read_store_coordinate(session.store, concat_dim)
         if existing is not None and existing.size:
             logging.info(
                 "Existing store '%s' extent: %d step(s), min=%r max=%r",
-                args.concat_dim, existing.size, existing.min(), existing.max(),
+                concat_dim, existing.size, existing.min(), existing.max(),
             )
         else:
-            logging.info("Store has no '%s' coordinate yet.", args.concat_dim)
+            logging.info("Store has no '%s' coordinate yet.", concat_dim)
 
-        plan = build_write_plan(vds, existing, dimension=args.concat_dim)
+        plan = build_write_plan(vds, existing, dimension=concat_dim)
         logging.info(
             "Write plan [%s]: %d new, %d already-present granule(s)",
             plan.mode, plan.n_new, plan.n_region,
@@ -219,7 +272,7 @@ def main():
         if args.dry_run:
             # Report any granule that would be a SHIFTED-time move (same URL
             # already in the store at a different time) without touching it.
-            stored = read_source_url_map(session.store, args.concat_dim)
+            stored = read_source_url_map(session.store, concat_dim)
             incoming_times = {}
             for t, u in url_map.items():
                 incoming_times.setdefault(u, set()).add(t)
@@ -236,13 +289,13 @@ def main():
         # If a granule was reprocessed with a SHIFTED time (same URL, new time),
         # drop the stale step first so the write is a move, not a duplicate.
         # No-op unless the store already carries source_url.
-        retired = retire_moved_urls(session, url_map, concat_dim=args.concat_dim)
+        retired = retire_moved_urls(session, url_map, concat_dim=concat_dim)
         if retired["n_retired"]:
             logging.info("Retired %d moved granule step(s) at %s=%s",
-                         retired["n_retired"], args.concat_dim, retired["retired"])
+                         retired["n_retired"], concat_dim, retired["retired"])
             # existing axis changed; re-read so the plan reflects the removal
-            existing = read_store_coordinate(session.store, args.concat_dim)
-            plan = build_write_plan(vds, existing, dimension=args.concat_dim)
+            existing = read_store_coordinate(session.store, concat_dim)
+            plan = build_write_plan(vds, existing, dimension=concat_dim)
 
         if plan.is_empty and not retired["n_retired"]:
             logging.info("Nothing to write — no commit made.")
@@ -252,7 +305,10 @@ def main():
             apply_write_plan(session, vds, plan)
 
         # Record/refresh the time -> URL link for everything just written.
-        reconcile_source_urls(session, url_map, concat_dim=args.concat_dim)
+        reconcile_source_urls(session, url_map, concat_dim=concat_dim)
+        if granule_coord_spec:
+            # Per-step coords derived from source_url (e.g. SWOT orbit/cycle/ppass).
+            reconcile_granule_coords(session, granule_coord_spec, concat_dim=concat_dim)
 
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         retired_note = f", {retired['n_retired']} moved" if retired["n_retired"] else ""

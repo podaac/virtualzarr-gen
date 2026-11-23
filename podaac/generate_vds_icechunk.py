@@ -17,23 +17,30 @@ from urllib.parse import urlparse
 
 import earthaccess
 import icechunk
+import pandas as pd
 import xarray as xr
 from dask.distributed import Client, LocalCluster
 from obstore.auth.earthdata import NasaEarthdataCredentialProvider
 from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
-from virtualizarr.parsers import HDFParser
 import virtualizarr as vz
 
 from podaac.collection_config import (
     PREPROCESS_FUNCTIONS,
     credentials_endpoint_for_bucket,
     get_collection_config,
+    get_granule_coord_spec,
     get_store_prefix_https,
     get_store_prefix_s3,
+    https_host_for_bucket,
     s3_to_http_url,
+    virtual_open_kwargs,
 )
-from icechunk_pipeline.source_url_coord import url_map_from_vds, reconcile_source_urls
+from icechunk_pipeline.source_url_coord import (
+    reconcile_granule_coords,
+    reconcile_source_urls,
+    url_map_from_vds,
+)
 
 
 # Search-only overrides for collections that require multiple granule-name
@@ -99,12 +106,38 @@ def get_temporal_range(start_date, end_date):
     return None
 
 
+def _clip_temporal(query_range, temporal):
+    """Intersect a special query's date range with the requested one.
+
+    Returns None when they do not overlap. Dates are parsed (any format pandas
+    understands, e.g. 2022-01-01 or 1-1-2022) and returned as ISO strings; a
+    missing start or end leaves that side unbounded.
+    """
+    start, end = (pd.Timestamp(d) for d in query_range)
+    if temporal:
+        if is_valid_date(temporal[0]):
+            start = max(start, pd.Timestamp(temporal[0]))
+        if is_valid_date(temporal[1]):
+            end = min(end, pd.Timestamp(temporal[1]))
+    if start > end:
+        return None
+    return (start.isoformat(), end.isoformat())
+
+
 def search_granules(collection, temporal):
-    """Search Earthdata for granules of a collection, honoring special searches."""
+    """Search Earthdata for granules of a collection, honoring special searches.
+
+    Special (multi-query) searches are narrowed to --start-date/--end-date when
+    given, so a small test run does not pull the whole record.
+    """
     if collection in SPECIAL_COLLECTION_SEARCHES:
         results = []
         for query in SPECIAL_COLLECTION_SEARCHES[collection]:
-            results.extend(earthaccess.search_data(**query))
+            query_temporal = _clip_temporal(query["temporal"], temporal)
+            if query_temporal is None:
+                continue
+            logging.info("Searching %s in %s", query["granule_name"], query_temporal)
+            results.extend(earthaccess.search_data(**{**query, "temporal": query_temporal}))
         return results
 
     if temporal:
@@ -187,17 +220,21 @@ def _open_or_create_repo(storage, config):
     return repo
 
 
-def _write_fresh_snapshot(repo, vds, url_map, concat_dim, message):
+def _write_fresh_snapshot(repo, vds, url_map, concat_dim, message, granule_coord_spec=None):
     """Replace the repo contents with vds in a single atomic commit.
 
     The clear only affects this session; readers keep seeing the previous
     snapshot until commit, and a failed run commits nothing.
+    ``granule_coord_spec`` (from collection_config) adds per-step coordinates
+    derived from source_url, e.g. SWOT orbit/cycle/ppass/filename.
     """
     session = repo.writable_session("main")
     session.store.sync_clear()
     vds.virtualize.to_icechunk(session.store)
     if url_map:
         reconcile_source_urls(session, url_map, concat_dim=concat_dim)
+    if granule_coord_spec:
+        reconcile_granule_coords(session, granule_coord_spec, concat_dim=concat_dim)
     return session.commit(message)
 
 
@@ -241,6 +278,10 @@ def main(
         batch_size = config["batch_size"]
 
     preprocess_fn = PREPROCESS_FUNCTIONS.get(preprocess) if preprocess else None
+    # Parser (drop_variables), loadable_variables and combine_attrs follow the
+    # collection config, so append parses granules exactly the same way.
+    open_kwargs = virtual_open_kwargs(config)
+    granule_coord_spec = get_granule_coord_spec(config)
 
     logging.info("Collection: %s", collection)
     logging.info("Output bucket: s3://%s/virtual_collections/%s/", output_bucket, collection)
@@ -254,6 +295,7 @@ def main(
     logging.info("coords: %s", coords)
     logging.info("preprocess: %s", preprocess or "none")
     logging.info("sort_by: %s", sort_by or "none")
+    logging.info("open kwargs: %s", {k: v for k, v in open_kwargs.items() if k != "parser"})
     logging.info("CPU count = %d", multiprocessing.cpu_count())
 
     auth = earthaccess.login()
@@ -307,7 +349,7 @@ def main(
             "data_vars": data_vars,
             "coords": coords,
             "compat": "override",
-            "combine_attrs": "override",
+            "combine_attrs": open_kwargs["combine_attrs"],
         }
 
         logging.info("Generating virtual references...")
@@ -342,7 +384,7 @@ def main(
                 mfdataset_kwargs = {
                     "urls": batch,
                     "registry": s3_obstore_registry,
-                    "parser": HDFParser(),
+                    **open_kwargs,
                     "decode_times": False,
                     "parallel": "dask",
                     "combine": "nested",
@@ -365,7 +407,7 @@ def main(
                 data_vars=data_vars,
                 coords=coords,
                 compat="override",
-                combine_attrs="override",
+                combine_attrs=open_kwargs["combine_attrs"],
             )
 
         if sort_by:
@@ -403,14 +445,16 @@ def main(
         # Derive the time -> source URL map from the manifest already in the VDS
         # (no extra granule reads). Written into each store as a materialized
         # source_url coordinate so the append pipeline can retire a granule that
-        # is later reprocessed with a shifted time. Best-effort: never fail
-        # generation over it (e.g. multi-step-per-chunk collections, or a
-        # non-coordinate concat dim like level-2 "granule").
+        # is later reprocessed with a shifted time. Best-effort (e.g. multi-step-
+        # per-chunk collections, or a bare --level-2-data index), unless the
+        # collection derives granule coords from source_url, which needs it.
         url_map_s3 = None
         try:
             url_map_s3 = url_map_from_vds(vds_s3, concat_dim=concat_dim)
             logging.info("Derived source_url map for %d step(s).", len(url_map_s3))
         except Exception as exc:
+            if granule_coord_spec:
+                raise
             logging.warning("Skipping source_url (could not derive map): %s", exc)
 
         # Write to S3-native Icechunk stores. Store prefixes come from the shared
@@ -420,21 +464,25 @@ def main(
 
         logging.info("Writing S3 Icechunk store: s3://%s/%s", output_bucket, s3_prefix)
         repo_s3 = create_icechunk_repo_s3access(output_bucket, s3_prefix, "s3://" + bucket)
-        _write_fresh_snapshot(repo_s3, vds_s3, url_map_s3, concat_dim, commit_msg)
+        _write_fresh_snapshot(repo_s3, vds_s3, url_map_s3, concat_dim, commit_msg,
+                              granule_coord_spec)
         logging.info("S3 store committed.")
 
         http_prefix = get_store_prefix_https(collection)
         logging.info("Writing HTTP Icechunk store: s3://%s/%s", output_bucket, http_prefix)
+        # The HTTPS prefix follows the source bucket's archive host (SWOT
+        # buckets live on archive.swot.podaac...), matching s3_to_http_url.
         repo_http = create_icechunk_repo_httpaccess(
             output_bucket,
             http_prefix,
-            "https://archive.podaac.earthdata.nasa.gov/podaac-ops-cumulus-protected/",
+            f"https://{https_host_for_bucket(bucket)}/{bucket}/",
         )
         # Same steps, URLs rewritten to match the HTTP store's manifest.
         url_map_http = (
             {t: s3_to_http_url(u) for t, u in url_map_s3.items()} if url_map_s3 else None
         )
-        _write_fresh_snapshot(repo_http, vds_http, url_map_http, concat_dim, commit_msg)
+        _write_fresh_snapshot(repo_http, vds_http, url_map_http, concat_dim, commit_msg,
+                              granule_coord_spec)
         logging.info("HTTP store committed.")
 
         logging.info(

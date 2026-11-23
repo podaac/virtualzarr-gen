@@ -46,13 +46,13 @@ import xarray as xr
 from obstore.auth.earthdata import NasaEarthdataCredentialProvider
 from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
-from virtualizarr.parsers import HDFParser
 import virtualizarr as vz
 
 from icechunk_pipeline.icechunk_append import read_store_coordinate, build_write_plan, apply_write_plan
 from icechunk_pipeline.source_url_coord import (
     url_map_from_granules,
     retire_moved_urls,
+    reconcile_granule_coords,
     reconcile_source_urls,
 )
 
@@ -60,8 +60,10 @@ from podaac.collection_config import (
     BUCKET_TO_HOST,
     DEFAULT_HTTPS_HOST,
     get_collection_config,
+    get_granule_coord_spec,
     get_preprocess_fn,
     get_store_prefix_s3,
+    virtual_open_kwargs,
 )
 
 
@@ -82,7 +84,13 @@ def open_repo_s3(bucket, prefix, vcc_bucket):
 
 
 def build_vds(data_urls, auth, concat_dim="time", data_vars="minimal",
-              coords="minimal", preprocess_fn=None):
+              coords="minimal", preprocess_fn=None, open_kwargs=None):
+    """Build a VDS from S3 granule URLs.
+
+    ``open_kwargs`` (collection_config.virtual_open_kwargs) sets the parser,
+    loadable_variables and combine_attrs, so granules parse the same way as at
+    generation. Defaults to a plain HDFParser with combine_attrs="override".
+    """
     parsed_url = urlparse(data_urls[0])
     bucket = parsed_url.netloc
     # Credentials endpoint follows the archive host of the source bucket
@@ -104,7 +112,6 @@ def build_vds(data_urls, auth, concat_dim="time", data_vars="minimal",
     mfdataset_kwargs = dict(
         urls=data_urls,
         registry=registry,
-        parser=HDFParser(),
         decode_times=False,
         parallel="dask",
         combine="nested",
@@ -112,7 +119,7 @@ def build_vds(data_urls, auth, concat_dim="time", data_vars="minimal",
         data_vars=data_vars,
         coords=coords,
         compat="override",
-        combine_attrs="override",
+        **(open_kwargs or virtual_open_kwargs({})),
     )
     if preprocess_fn:
         mfdataset_kwargs["preprocess"] = preprocess_fn
@@ -163,6 +170,8 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
     data_vars = config["data_vars"]
     coords = config["coords"]
     preprocess_fn = get_preprocess_fn(config)
+    open_kwargs = virtual_open_kwargs(config)
+    granule_coord_spec = get_granule_coord_spec(config)
 
     logging.info("[%s] Building VDS for %d granule(s)...", collection, len(granule_urls))
     vds, source_bucket = build_vds(
@@ -171,6 +180,7 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
         data_vars=data_vars,
         coords=coords,
         preprocess_fn=preprocess_fn,
+        open_kwargs=open_kwargs,
     )
     logging.info("[%s] New VDS shape: %s", collection, dict(vds.sizes))
 
@@ -187,7 +197,7 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
     # preprocess). The URL is the stable identity across reprocessing; time can
     # change.
     def _build_vds_fn(urls, a, **kw):
-        return build_vds(urls, a, preprocess_fn=preprocess_fn, **kw)
+        return build_vds(urls, a, preprocess_fn=preprocess_fn, open_kwargs=open_kwargs, **kw)
 
     url_map = url_map_from_granules(
         granule_urls, auth, concat_dim=concat_dim,
@@ -226,6 +236,9 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
 
     # Record/refresh the time -> URL link for everything just written.
     reconcile_source_urls(session, url_map, concat_dim=concat_dim)
+    if granule_coord_spec:
+        # Per-step coords derived from source_url (e.g. SWOT orbit/cycle/ppass).
+        reconcile_granule_coords(session, granule_coord_spec, concat_dim=concat_dim)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     retired_note = f", {retired['n_retired']} moved" if retired["n_retired"] else ""

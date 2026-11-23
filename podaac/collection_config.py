@@ -12,9 +12,15 @@ Schema (all fields optional except concat_dim/data_vars/coords, which have
 defaults via get_collection_config):
 
     concat_dim : str            dimension to append/concat along (default "time")
-    data_vars  : "minimal" | [str, ...]   xarray data_vars strategy
-    coords     : "minimal" | "all"        xarray coords strategy
+    data_vars  : "minimal" | "all" | [str, ...]   xarray data_vars strategy
+    coords     : "minimal" | "all" | [str, ...]   xarray coords strategy
+    combine_attrs : str         xarray combine_attrs strategy (default "override")
     preprocess : str | None     key into PREPROCESS_FUNCTIONS (per-granule fn)
+    loadable_variables : [str] | None   variables loaded into memory (None =
+                                virtualizarr's default: the dimension coordinates)
+    drop_variables : [str] | None       variables the HDF parser skips
+    granule_coords : str | None key into GRANULE_COORD_SPECS: extra per-step
+                                coordinates derived from each step's source_url
     sort       : bool           sortby(concat_dim) after combine/append
     attrs      : dict           extra dataset attributes to set at generation
     n_workers  : int            Dask workers for generation (default 32)
@@ -22,7 +28,9 @@ defaults via get_collection_config):
     batch_size : int            granules per mfdataset batch at generation
 """
 
+import os
 import re
+from datetime import datetime
 
 import numpy as np
 
@@ -90,9 +98,79 @@ def _preprocess_time_from_filename(ds):
     return ds.assign_coords(time=[date])
 
 
+# --- SWOT L2 (swath) -------------------------------------------------------
+# SWOT L2 `time` is 2-D, so granules stack along a new `granule` dimension. Its
+# coordinate is the granule start time, encoded as integer seconds since the
+# SWOT epoch and parsed from the filename. Generation and append both see the
+# same stable, sortable value for a granule, which the coordinate-aware append
+# planner (icechunk_append) needs. A plain 0..N index would make every new
+# granule collide with an existing one.
+#   SWOT_L2_LR_SSH_<Variant>_<CCC>_<PPP>_<start>_<end>_<CRID>_<counter>.nc
+SWOT_L2_FILENAME_RE = re.compile(r"_(\d{3})_(\d{3})_(\d{8}T\d{6})_(\d{8}T\d{6})_")
+SWOT_TIME_UNITS = "seconds since 2000-01-01 00:00:00"
+_SWOT_EPOCH = datetime(2000, 1, 1)
+
+
+def parse_swot_l2_filename(path_or_url):
+    """Return cycle, pass, start (seconds since 2000-01-01) and the basename."""
+    name = os.path.basename(str(path_or_url))
+    match = SWOT_L2_FILENAME_RE.search(name)
+    if not match:
+        raise ValueError(f"Not a SWOT L2 granule filename: {name!r}")
+    start = datetime.strptime(match.group(3), "%Y%m%dT%H%M%S")
+    return {
+        "cycle": int(match.group(1)),
+        "ppass": int(match.group(2)),
+        "start_seconds": int((start - _SWOT_EPOCH).total_seconds()),
+        "filename": name,
+    }
+
+
+def _preprocess_swot_l2_granule(ds):
+    """Give a SWOT L2 granule a length-1 `granule` dim keyed by its start time."""
+    info = parse_swot_l2_filename(ds.encoding.get("source", ""))
+    ds = ds.expand_dims(granule=[info["start_seconds"]])
+    ds["granule"].attrs.update(
+        units=SWOT_TIME_UNITS, calendar="standard", long_name="granule start time",
+    )
+    return ds
+
+
 PREPROCESS_FUNCTIONS = {
     "expand-time-dim": _preprocess_expand_time_dim,
     "time-from-filename": _preprocess_time_from_filename,
+    "swot-l2-granule": _preprocess_swot_l2_granule,
+}
+
+
+# ---------------------------------------------------------------------------
+# Per-step coordinates derived from source_url
+# ---------------------------------------------------------------------------
+# Each spec has a `fn(url) -> {name: value}` and `vars: {name: (dtype, attrs)}`.
+# source_url_coord.reconcile_granule_coords writes these as chunk-size-1 arrays
+# along the concat dim, so append inserts and deletes can shift them.
+
+def _swot_l2_granule_coords(url):
+    info = parse_swot_l2_filename(url)
+    return {
+        "orbit": info["start_seconds"],
+        "cycle": info["cycle"],
+        "ppass": info["ppass"],
+        "filename": info["filename"],
+    }
+
+
+GRANULE_COORD_SPECS = {
+    "swot-l2": {
+        "fn": _swot_l2_granule_coords,
+        "vars": {
+            "orbit": (np.int64, {"units": SWOT_TIME_UNITS, "calendar": "standard",
+                                 "long_name": "granule start time"}),
+            "cycle": (np.int32, {"long_name": "cycle number"}),
+            "ppass": (np.int32, {"long_name": "pass number"}),
+            "filename": (np.dtypes.StringDType(), {"long_name": "source granule filename"}),
+        },
+    },
 }
 
 
@@ -111,7 +189,11 @@ DEFAULT_CONFIG = {
     "concat_dim": "time",
     "data_vars": "minimal",
     "coords": "minimal",
+    "combine_attrs": "override",
     "preprocess": None,
+    "loadable_variables": None,
+    "drop_variables": None,
+    "granule_coords": None,
     "sort": False,
     "attrs": {},
     "n_workers": 32,
@@ -189,6 +271,25 @@ COLLECTION_CONFIG = {
             "history": "Icechunk v2 VDS for NEUROST SSH-SST",
         },
     },
+    # Recipe from vz2_icechunk_SWOT_L2_SSH_EXPERT_D.ipynb. Only num_lines and
+    # num_pixels are loaded; latitude/longitude are concatenated along
+    # `granule`, other coords come from the first granule. polarization_karin is
+    # a character variable the parser cannot virtualize.
+    "SWOT_L2_LR_SSH_EXPERT_D": {
+        "concat_dim": "granule",
+        "data_vars": "all",
+        "coords": ["latitude", "longitude"],
+        "combine_attrs": "drop_conflicts",
+        "preprocess": "swot-l2-granule",
+        "loadable_variables": ["num_lines", "num_pixels"],
+        "drop_variables": ["polarization_karin"],
+        "granule_coords": "swot-l2",
+        "sort": True,
+        "n_workers": 32,
+        "attrs": {
+            "history": "Icechunk v2 VDS for SWOT L2 LR SSH Expert D",
+        },
+    },
 }
 
 
@@ -204,3 +305,28 @@ def get_preprocess_fn(config):
     """Resolve the preprocess function (or None) from a config dict."""
     name = config.get("preprocess")
     return PREPROCESS_FUNCTIONS.get(name) if name else None
+
+
+def get_granule_coord_spec(config):
+    """Resolve the derived per-step coordinate spec (or None) from a config dict."""
+    name = config.get("granule_coords")
+    return GRANULE_COORD_SPECS[name] if name else None
+
+
+def virtual_open_kwargs(config):
+    """Parser and combine kwargs for vz.open_virtual_mfdataset, from a config.
+
+    Shared by generation and every append path, so a granule is parsed the same
+    way however it reaches the store. The preprocess fn is resolved separately
+    (get_preprocess_fn) because callers already thread it through.
+    """
+    from virtualizarr.parsers import HDFParser  # keep this module import-light
+
+    drop = config.get("drop_variables")
+    kwargs = {
+        "parser": HDFParser(drop_variables=list(drop)) if drop else HDFParser(),
+        "combine_attrs": config.get("combine_attrs") or "override",
+    }
+    if config.get("loadable_variables") is not None:
+        kwargs["loadable_variables"] = list(config["loadable_variables"])
+    return kwargs
