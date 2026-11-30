@@ -10,10 +10,10 @@ dependencies = [
     "zarr==3.4.2",
     "xarray==2026.9.0",
     "obstore==0.12.1",
-    "dask[complete]==2026.8.0",
+    "dask[complete]==2026.11.0",
     "fsspec==2026.9.0",
-    "icechunk==2.3.1",
-    "earthaccess==0.19.0",
+    "icechunk==2.4.1",
+    "earthaccess==1.0.0",
     "h5py==3.16.0",
     "boto3",
 ]
