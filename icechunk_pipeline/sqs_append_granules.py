@@ -54,6 +54,8 @@ from icechunk_pipeline.source_url_coord import (
     retire_moved_urls,
     reconcile_granule_coords,
     reconcile_source_urls,
+    select_granule_versions,
+    stored_source_urls,
 )
 
 from podaac.collection_config import (
@@ -61,6 +63,7 @@ from podaac.collection_config import (
     DEFAULT_HTTPS_HOST,
     get_collection_config,
     get_granule_coord_spec,
+    get_granule_identity_spec,
     get_preprocess_fn,
     get_store_prefix_s3,
     virtual_open_kwargs,
@@ -172,6 +175,20 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
     preprocess_fn = get_preprocess_fn(config)
     open_kwargs = virtual_open_kwargs(config)
     granule_coord_spec = get_granule_coord_spec(config)
+    identity_spec = get_granule_identity_spec(config)
+    store_prefix = get_store_prefix_s3(collection)
+
+    if identity_spec:
+        # Several versions of one granule: keep the newest in the batch and
+        # never let an older one replace a newer version already stored.
+        stored = stored_source_urls(
+            icechunk.s3_storage(bucket=store_bucket, prefix=store_prefix, region="us-west-2"),
+            concat_dim,
+        )
+        granule_urls = select_granule_versions(granule_urls, identity_spec, stored)
+        if not granule_urls:
+            logging.info("[%s] Nothing to write: every granule is superseded.", collection)
+            return
 
     logging.info("[%s] Building VDS for %d granule(s)...", collection, len(granule_urls))
     vds, source_bucket = build_vds(
@@ -184,7 +201,6 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
     )
     logging.info("[%s] New VDS shape: %s", collection, dict(vds.sizes))
 
-    store_prefix = get_store_prefix_s3(collection)
     vcc_bucket = f"s3://{source_bucket}"
 
     repo = open_repo_s3(store_bucket, store_prefix, vcc_bucket)
@@ -208,7 +224,10 @@ def append_to_collection(collection, granule_urls, store_bucket, auth):
     # drop the old step first so the write becomes a move, not a duplicate. This
     # only matches when the store already carries source_url; otherwise it is a
     # no-op. Runs before read_store_coordinate so the plan sees the removal.
-    retired = retire_moved_urls(session, url_map, concat_dim=concat_dim)
+    retired = retire_moved_urls(
+        session, url_map, concat_dim=concat_dim,
+        identity_fn=identity_spec["key"] if identity_spec else None,
+    )
     if retired["n_retired"]:
         logging.info("[%s] Retired %d moved granule step(s) at %s=%s",
                      collection, retired["n_retired"], concat_dim, retired["retired"])

@@ -30,9 +30,11 @@ from podaac.collection_config import (
     credentials_endpoint_for_bucket,
     get_collection_config,
     get_granule_coord_spec,
+    get_granule_identity_spec,
     get_store_prefix_https,
     get_store_prefix_s3,
     https_host_for_bucket,
+    latest_versions,
     s3_to_http_url,
     virtual_open_kwargs,
 )
@@ -307,6 +309,20 @@ def main(
         sys.exit(0)
 
     logging.info("Found %d granules.", len(granule_info))
+
+    # CMR can list several versions of one granule (SWOT re-issues a pass as
+    # _01, _02, ...). They share a concat-dim value, so keep only the newest.
+    identity_spec = get_granule_identity_spec(config)
+    if identity_spec:
+        granule_info, superseded = latest_versions(
+            granule_info, identity_spec, url_of=lambda g: g.data_links(access="direct")[0],
+        )
+        if superseded:
+            logging.info(
+                "Dropped %d superseded granule version(s); %d remain. e.g. %s",
+                len(superseded), len(granule_info),
+                [g.data_links(access="direct")[0].rsplit("/", 1)[-1] for g in superseded[:3]],
+            )
     data_s3links = [g.data_links(access="direct")[0] for g in granule_info]
     logging.info("Found %d data files.", len(data_s3links))
     if not data_s3links:

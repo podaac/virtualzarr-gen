@@ -1,8 +1,14 @@
 """
-Transform CNM-R (Cloud Notification Mechanism Response) messages from SNS
-into granule append messages for the SQS FIFO queue.
+Transform CNM-R (Cloud Notification Mechanism Response) messages into granule
+append messages for the SQS FIFO queue.
 
-CNM-R input (from Cumulus via SNS):
+Flow: SNS topic -> standard "inbox" SQS queue -> this Lambda -> append FIFO queue.
+The inbox queue makes a failed transform retryable (and lands it in a DLQ after
+repeated failures) instead of being dropped by SNS's asynchronous Lambda invoke.
+The Lambda reports per-message failures (ReportBatchItemFailures), so a bad
+send only retries that message, not the whole batch.
+
+CNM-R input (from Cumulus via SNS, delivered as the SQS message body):
     {
         "collection": "MUR25-JPL-L4-GLOB-v04.2",
         "response": {"status": "SUCCESS", ...},
@@ -89,18 +95,39 @@ def extract_data_uris(cnm_message):
     return s3_uris
 
 
+def cnm_message_from_record(record):
+    """Return the CNM-R JSON string carried by one record.
+
+    SQS records carry it in `body`: the CNM-R itself when the SNS subscription
+    uses raw message delivery, or the SNS envelope (`Type`/`Message`) when it
+    does not. Direct SNS-to-Lambda records (`Sns.Message`) are still accepted.
+    """
+    if "Sns" in record:
+        return record["Sns"].get("Message", "{}")
+    body = record.get("body", "{}")
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return body
+    if isinstance(parsed, dict) and parsed.get("Type") == "Notification" and "Message" in parsed:
+        return parsed["Message"]
+    return body
+
+
 def handler(event, context):
     if not QUEUE_URL:
         raise ValueError("APPEND_QUEUE_URL environment variable is required")
 
     records = event.get("Records", [])
-    logger.info("Received %d SNS record(s)", len(records))
+    logger.info("Received %d record(s)", len(records))
 
     sent = 0
     skipped = 0
+    failures = []
 
     for record in records:
-        sns_message = record.get("Sns", {}).get("Message", "{}")
+        message_id = record.get("messageId")
+        sns_message = cnm_message_from_record(record)
 
         try:
             cnm = json.loads(sns_message)
@@ -137,16 +164,25 @@ def handler(event, context):
         logger.info("Sending to SQS: collection=%s granules=%d uris=%s",
                      collection, len(granule_uris), granule_uris)
 
-        sqs.send_message(
-            QueueUrl=QUEUE_URL,
-            MessageBody=msg_body,
-            MessageGroupId=collection,
-        )
+        try:
+            sqs.send_message(
+                QueueUrl=QUEUE_URL,
+                MessageBody=msg_body,
+                MessageGroupId=collection,
+            )
+        except Exception:
+            # Retry just this message; after maxReceiveCount it goes to the DLQ.
+            logger.exception("Failed to send to append queue: collection=%s", collection)
+            if message_id:
+                failures.append({"itemIdentifier": message_id})
+                continue
+            raise  # direct SNS invoke (no messageId): let Lambda retry the event
         sent += 1
 
-    logger.info("Done: sent=%d skipped=%d", sent, skipped)
+    logger.info("Done: sent=%d skipped=%d failed=%d", sent, skipped, len(failures))
 
     return {
+        "batchItemFailures": failures,
         "statusCode": 200,
-        "body": json.dumps({"sent": sent, "skipped": skipped}),
+        "body": json.dumps({"sent": sent, "skipped": skipped, "failed": len(failures)}),
     }

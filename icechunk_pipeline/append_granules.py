@@ -46,6 +46,8 @@ from icechunk_pipeline.source_url_coord import (
     retire_moved_urls,
     reconcile_granule_coords,
     reconcile_source_urls,
+    select_granule_versions,
+    stored_source_urls,
     read_source_url_map,
 )
 from podaac.collection_config import (
@@ -53,6 +55,7 @@ from podaac.collection_config import (
     credentials_endpoint_for_bucket,
     get_collection_config,
     get_granule_coord_spec,
+    get_granule_identity_spec,
     get_preprocess_fn,
     get_store_prefix_s3,
     virtual_open_kwargs,
@@ -191,11 +194,25 @@ def main():
     preprocess_fn = get_preprocess_fn(config)
     open_kwargs = virtual_open_kwargs(config)
     granule_coord_spec = get_granule_coord_spec(config)
+    identity_spec = get_granule_identity_spec(config)
 
     granule_urls = load_granule_urls(args.granule_file, args.granules)
     if not granule_urls:
         logging.error("No granule URLs provided.")
         sys.exit(1)
+
+    if identity_spec:
+        # Several versions of one granule: keep the newest in the batch and
+        # never let an older one replace a newer version already stored.
+        stored = stored_source_urls(
+            icechunk.s3_storage(bucket=args.store_bucket, prefix=args.store_prefix,
+                                region="us-west-2"),
+            concat_dim,
+        )
+        granule_urls = select_granule_versions(granule_urls, identity_spec, stored)
+        if not granule_urls:
+            logging.info("Nothing to write: every granule is superseded.")
+            return
 
     logging.info("Granules to append: %d", len(granule_urls))
     for url in granule_urls:
@@ -289,7 +306,10 @@ def main():
         # If a granule was reprocessed with a SHIFTED time (same URL, new time),
         # drop the stale step first so the write is a move, not a duplicate.
         # No-op unless the store already carries source_url.
-        retired = retire_moved_urls(session, url_map, concat_dim=concat_dim)
+        retired = retire_moved_urls(
+            session, url_map, concat_dim=concat_dim,
+            identity_fn=identity_spec["key"] if identity_spec else None,
+        )
         if retired["n_retired"]:
             logging.info("Retired %d moved granule step(s) at %s=%s",
                          retired["n_retired"], concat_dim, retired["retired"])

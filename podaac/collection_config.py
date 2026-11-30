@@ -21,6 +21,8 @@ defaults via get_collection_config):
     drop_variables : [str] | None       variables the HDF parser skips
     granule_coords : str | None key into GRANULE_COORD_SPECS: extra per-step
                                 coordinates derived from each step's source_url
+    granule_identity : str | None  key into GRANULE_IDENTITY_SPECS: which files
+                                are versions of one granule (keep the newest)
     sort       : bool           sortby(concat_dim) after combine/append
     attrs      : dict           extra dataset attributes to set at generation
     n_workers  : int            Dask workers for generation (default 32)
@@ -106,7 +108,9 @@ def _preprocess_time_from_filename(ds):
 # planner (icechunk_append) needs. A plain 0..N index would make every new
 # granule collide with an existing one.
 #   SWOT_L2_LR_SSH_<Variant>_<CCC>_<PPP>_<start>_<end>_<CRID>_<counter>.nc
-SWOT_L2_FILENAME_RE = re.compile(r"_(\d{3})_(\d{3})_(\d{8}T\d{6})_(\d{8}T\d{6})_")
+SWOT_L2_FILENAME_RE = re.compile(
+    r"_(\d{3})_(\d{3})_(\d{8}T\d{6})_(\d{8}T\d{6})_([A-Z0-9]+)_(\d+)\.nc$"
+)
 SWOT_TIME_UNITS = "seconds since 2000-01-01 00:00:00"
 _SWOT_EPOCH = datetime(2000, 1, 1)
 
@@ -122,6 +126,8 @@ def parse_swot_l2_filename(path_or_url):
         "cycle": int(match.group(1)),
         "ppass": int(match.group(2)),
         "start_seconds": int((start - _SWOT_EPOCH).total_seconds()),
+        "crid": match.group(5),
+        "counter": int(match.group(6)),
         "filename": name,
     }
 
@@ -160,6 +166,71 @@ def _swot_l2_granule_coords(url):
     }
 
 
+# ---------------------------------------------------------------------------
+# Granule identity: which files are versions of the same granule
+# ---------------------------------------------------------------------------
+# CMR can hold several versions of one granule. SWOT reprocessing re-issues a
+# pass with a higher product counter (_01, _02, ...), sometimes with a shifted
+# start time. Each spec has `key(url)`, the identity shared by all versions,
+# and `version(url)`, sortable so that the highest value is the newest.
+
+def _swot_l2_identity(url):
+    info = parse_swot_l2_filename(url)
+    return (info["cycle"], info["ppass"])
+
+
+def _swot_l2_version(url):
+    info = parse_swot_l2_filename(url)
+    return (info["counter"], info["crid"])
+
+
+GRANULE_IDENTITY_SPECS = {
+    "swot-l2": {"key": _swot_l2_identity, "version": _swot_l2_version},
+}
+
+
+def latest_versions(items, spec, url_of=lambda item: item):
+    """Keep only the newest version of each granule, preserving input order.
+
+    ``items`` can be URLs or CMR results (pass ``url_of`` to get each one's
+    URL). Returns ``(kept, dropped)``; ``dropped`` lists the superseded items.
+    """
+    best = {}
+    for i, item in enumerate(items):
+        url = url_of(item)
+        key = spec["key"](url)
+        if key not in best or spec["version"](url) > spec["version"](url_of(items[best[key]])):
+            best[key] = i
+    keep = set(best.values())
+    kept = [item for i, item in enumerate(items) if i in keep]
+    dropped = [item for i, item in enumerate(items) if i not in keep]
+    return kept, dropped
+
+
+def drop_older_versions(urls, stored_urls, spec):
+    """Drop incoming URLs that are older than the version already stored.
+
+    Guards against a late delivery of an old version overwriting or retiring a
+    newer one. A re-delivery of the same version is kept, since it is a
+    normal in-place overwrite. Returns ``(kept, dropped)``.
+    """
+    newest_stored = {}
+    for url in stored_urls:
+        if not url:
+            continue
+        key, version = spec["key"](url), spec["version"](url)
+        if key not in newest_stored or version > newest_stored[key]:
+            newest_stored[key] = version
+    kept, dropped = [], []
+    for url in urls:
+        stored_version = newest_stored.get(spec["key"](url))
+        if stored_version is not None and spec["version"](url) < stored_version:
+            dropped.append(url)
+        else:
+            kept.append(url)
+    return kept, dropped
+
+
 GRANULE_COORD_SPECS = {
     "swot-l2": {
         "fn": _swot_l2_granule_coords,
@@ -194,6 +265,7 @@ DEFAULT_CONFIG = {
     "loadable_variables": None,
     "drop_variables": None,
     "granule_coords": None,
+    "granule_identity": None,
     "sort": False,
     "attrs": {},
     "n_workers": 32,
@@ -284,6 +356,10 @@ COLLECTION_CONFIG = {
         "loadable_variables": ["num_lines", "num_pixels"],
         "drop_variables": ["polarization_karin"],
         "granule_coords": "swot-l2",
+        # CMR keeps old versions (_01/_02/_04) of reprocessed passes; keep the
+        # newest per (cycle, pass), and on append retire a superseded version
+        # even when its start time shifted.
+        "granule_identity": "swot-l2",
         "sort": True,
         "n_workers": 32,
         "attrs": {
@@ -311,6 +387,12 @@ def get_granule_coord_spec(config):
     """Resolve the derived per-step coordinate spec (or None) from a config dict."""
     name = config.get("granule_coords")
     return GRANULE_COORD_SPECS[name] if name else None
+
+
+def get_granule_identity_spec(config):
+    """Resolve the granule identity/version spec (or None) from a config dict."""
+    name = config.get("granule_identity")
+    return GRANULE_IDENTITY_SPECS[name] if name else None
 
 
 def virtual_open_kwargs(config):

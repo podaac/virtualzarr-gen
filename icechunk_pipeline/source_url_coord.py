@@ -126,31 +126,59 @@ def url_map_from_vds(vds, concat_dim="time"):
     """
     if concat_dim in vds.coords:
         coord = np.asarray(vds[concat_dim].values)
+        values, counts = np.unique(coord, return_counts=True)
+        if values.size != coord.size:
+            dupes = values[counts > 1]
+            raise ValueError(
+                f"'{concat_dim}' has {coord.size - values.size} duplicate value(s) "
+                f"({dupes.size} distinct, e.g. {dupes[:5].tolist()}); several "
+                f"granules share a coordinate, e.g. multiple versions of one "
+                f"granule. Keep one per value (collection granule_identity)."
+            )
     elif concat_dim in vds.dims:
         coord = None  # index dimension with no materialized values
     else:
         raise ValueError(f"VDS has no '{concat_dim}' dimension")
 
+    # Union the step -> path map over every manifest-backed variable spanning
+    # concat_dim. A single variable can lack chunks for some steps (e.g. a
+    # granule where that variable is absent or all-fill, so the manifest has no
+    # entry), so relying on the first variable alone can leave steps unmapped.
+    mapping = {}
+    expected = None
     for name, var in vds.variables.items():
-        manifest = getattr(getattr(var, "data", None), "manifest", None)
+        data = getattr(var, "data", None)
+        manifest = getattr(data, "manifest", None)
         if manifest is None or concat_dim not in var.dims:
             continue
         axis = var.dims.index(concat_dim)
-        mapping = {}
+        # ManifestArray.chunks is None; the chunk shape lives on the metadata.
+        chunks = getattr(getattr(data, "metadata", None), "chunks", None)
+        chunk_len = chunks[axis] if chunks else None
+        if chunk_len not in (None, 1):
+            raise ValueError(
+                f"'{name}' has chunk size {chunk_len} along '{concat_dim}'; a "
+                f"per-step source_url is ambiguous."
+            )
+        expected = int(coord.size) if coord is not None else var.sizes[concat_dim]
         for chunk_key, entry in manifest.dict().items():
             pos = int(chunk_key.split(".")[axis])  # chunk index == step (size-1 chunks)
             value = _key(coord[pos]) if coord is not None else pos
-            mapping[value] = entry["path"]
-        expected = int(coord.size) if coord is not None else var.sizes[concat_dim]
-        if len(mapping) != expected:
-            raise ValueError(
-                f"'{name}' maps {len(mapping)} step(s) but '{concat_dim}' has "
-                f"{expected}; chunk size along '{concat_dim}' is probably not 1, "
-                f"so a per-step source_url is ambiguous."
-            )
-        return mapping
+            prev = mapping.setdefault(value, entry["path"])
+            if prev != entry["path"]:
+                raise ValueError(
+                    f"{concat_dim}={value!r} references both {prev} and "
+                    f"{entry['path']} (via '{name}'); per-step source_url is ambiguous."
+                )
 
-    raise ValueError(f"No manifest-backed variable spans '{concat_dim}'")
+    if expected is None:
+        raise ValueError(f"No manifest-backed variable spans '{concat_dim}'")
+    if len(mapping) != expected:
+        raise ValueError(
+            f"Manifests cover {len(mapping)} of {expected} '{concat_dim}' step(s); "
+            f"{expected - len(mapping)} step(s) have no chunk in any variable."
+        )
+    return mapping
 
 
 def read_source_url_map(store, concat_dim="time"):
@@ -289,13 +317,48 @@ def reconcile_granule_coords(session, spec, concat_dim="time"):
     return summary
 
 
+def stored_source_urls(storage, concat_dim="time"):
+    """All source URLs in the store on ``main`` (``[]`` if it has none yet).
+
+    Opens the repo without any virtual-chunk config: only the materialized
+    ``source_url`` array is read, never the referenced granule data.
+    """
+    import icechunk  # local: the rest of this module only needs zarr
+
+    try:
+        repo = icechunk.Repository.open(storage)
+    except Exception:
+        return []
+    return list(read_source_url_map(repo.readonly_session("main").store, concat_dim).values())
+
+
+def select_granule_versions(urls, spec, stored_urls):
+    """Pick which incoming URLs to write when a collection has versioned granules.
+
+    Keeps the newest version of each granule within the batch, then drops any
+    that are older than the version already in the store. ``spec`` comes from
+    ``collection_config.GRANULE_IDENTITY_SPECS``. Returns the URLs to write.
+    """
+    from podaac.collection_config import drop_older_versions, latest_versions
+
+    kept, superseded = latest_versions(list(urls), spec)
+    if superseded:
+        logger.info("skipping %d superseded version(s) in the batch: %s",
+                    len(superseded), superseded)
+    kept, older = drop_older_versions(kept, stored_urls, spec)
+    if older:
+        logger.warning("skipping %d granule(s) older than the stored version: %s",
+                       len(older), older)
+    return kept
+
+
 def source_urls_for_values(store, values, concat_dim="time"):
     """Query ``{value: url or None}`` for specific concat-dim values."""
     mapping = read_source_url_map(store, concat_dim)
     return {_key(v): mapping.get(_key(v)) for v in np.atleast_1d(np.asarray(values))}
 
 
-def retire_moved_urls(session, new_map, concat_dim="time"):
+def retire_moved_urls(session, new_map, concat_dim="time", identity_fn=None):
     """Delete store steps whose URL is being re-delivered at a *different* time.
 
     Handles the one reprocess case the planner cannot: a granule keeping its
@@ -315,21 +378,30 @@ def retire_moved_urls(session, new_map, concat_dim="time"):
     Does NOT touch a URL re-delivered at the *same* time -- that is a normal
     in-place overwrite the planner handles. Leaves the session uncommitted;
     returns ``{"retired": [old values deleted], "n_retired": int}``.
+
+    ``identity_fn(url)`` widens "same granule" beyond an identical URL, e.g.
+    SWOT's (cycle, pass), so a new *version* (a new filename) with a shifted
+    time also retires the old step. Callers must already have dropped incoming
+    versions older than the stored ones (collection_config.drop_older_versions),
+    or this would retire the newer step.
     """
     stored = read_source_url_map(session.store, concat_dim)  # {time: url}
     if not stored:
         return {"retired": [], "n_retired": 0}
+    identity = identity_fn or (lambda url: url)
 
-    # URL -> the time(s) it is being (re)delivered at now
-    incoming_times_by_url = {}
+    # granule identity -> the time(s) it is being (re)delivered at now
+    incoming_times_by_id = {}
     for value, url in new_map.items():
-        incoming_times_by_url.setdefault(url, set()).add(_key(value))
+        incoming_times_by_id.setdefault(identity(url), set()).add(_key(value))
 
-    # A stored step is stale iff its URL is being re-delivered, but NOT at this
-    # stored step's own time (that same-time case is a plain overwrite).
+    # A stored step is stale iff its granule is being re-delivered, but NOT at
+    # this stored step's own time (that same-time case is a plain overwrite).
     stale = []
     for time_value, url in stored.items():
-        new_times = incoming_times_by_url.get(url)
+        if not url:
+            continue
+        new_times = incoming_times_by_id.get(identity(url))
         if new_times is not None and _key(time_value) not in new_times:
             stale.append(time_value)
 

@@ -1,5 +1,9 @@
 /* ---------------------------------------------------------
-   CNM-R Transform Lambda: SNS → transform → SQS FIFO
+   CNM-R Transform Lambda: SNS → inbox SQS → transform → SQS FIFO
+
+   The inbox queue sits between SNS and the Lambda so a failed transform is
+   retried and, after repeated failures, lands in a DLQ (with an alarm) instead
+   of being dropped by SNS's asynchronous Lambda invocation.
    --------------------------------------------------------- */
 
 # --- Lambda package ---
@@ -110,20 +114,97 @@ resource "aws_sns_topic_policy" "cnm_response" {
   })
 }
 
-# --- SNS Subscription (transform Lambda to the owned topic) ---
+# --- Inbox queue: SNS -> standard SQS (durable, retryable) ---
 
-resource "aws_sns_topic_subscription" "cnm_to_transform" {
-  topic_arn = aws_sns_topic.cnm_response.arn
-  protocol  = "lambda"
-  endpoint  = aws_lambda_function.cnm_transform.arn
+resource "aws_sqs_queue" "cnm_inbox_dlq" {
+  name                      = "${local.resource_prefix}-cnm-inbox-dlq"
+  message_retention_seconds = 1209600 # 14 days
+
+  tags = {
+    Name = "${local.resource_prefix}-cnm-inbox-dlq"
+  }
 }
 
-resource "aws_lambda_permission" "sns_invoke_cnm_transform" {
-  statement_id  = "AllowSNSInvoke"
-  action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.cnm_transform.function_name
-  principal     = "sns.amazonaws.com"
-  source_arn    = aws_sns_topic.cnm_response.arn
+resource "aws_sqs_queue" "cnm_inbox" {
+  name                       = "${local.resource_prefix}-cnm-inbox"
+  visibility_timeout_seconds = 360     # >= 6x the transform Lambda timeout (60s)
+  message_retention_seconds  = 1209600 # 14 days
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.cnm_inbox_dlq.arn
+    maxReceiveCount     = 3
+  })
+
+  tags = {
+    Name = "${local.resource_prefix}-cnm-inbox"
+  }
+}
+
+# Only the owned CNM-R topic may send to the inbox queue.
+resource "aws_sqs_queue_policy" "cnm_inbox" {
+  queue_url = aws_sqs_queue.cnm_inbox.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "AllowCnmTopicSend"
+      Effect    = "Allow"
+      Principal = { Service = "sns.amazonaws.com" }
+      Action    = "sqs:SendMessage"
+      Resource  = aws_sqs_queue.cnm_inbox.arn
+      Condition = { ArnEquals = { "aws:SourceArn" = aws_sns_topic.cnm_response.arn } }
+    }]
+  })
+}
+
+# --- SNS Subscription (inbox queue to the owned topic) ---
+# Raw delivery: the SQS body is the CNM-R message itself (the handler also
+# accepts the SNS envelope, so toggling this is safe).
+
+resource "aws_sns_topic_subscription" "cnm_to_inbox" {
+  topic_arn            = aws_sns_topic.cnm_response.arn
+  protocol             = "sqs"
+  endpoint             = aws_sqs_queue.cnm_inbox.arn
+  raw_message_delivery = true
+
+  depends_on = [aws_sqs_queue_policy.cnm_inbox]
+}
+
+# --- Inbox -> transform Lambda ---
+
+resource "aws_lambda_event_source_mapping" "cnm_inbox" {
+  event_source_arn = aws_sqs_queue.cnm_inbox.arn
+  function_name    = aws_lambda_function.cnm_transform.arn
+  enabled          = true
+  batch_size       = 10
+
+  # A failed send retries only that message (see handler batchItemFailures).
+  function_response_types = ["ReportBatchItemFailures"]
+
+  depends_on = [aws_iam_role_policy.cnm_transform_inbox]
+}
+
+# --- DLQ alarm: a CNM-R that failed to transform 3 times needs attention ---
+
+resource "aws_cloudwatch_metric_alarm" "cnm_inbox_dlq" {
+  alarm_name          = "${local.resource_prefix}-cnm-inbox-dlq-not-empty"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  period              = 300
+  statistic           = "Maximum"
+  threshold           = 0
+  alarm_description   = "A CNM-R message failed to transform 3 times and is in the cnm-inbox DLQ; its granules were not queued for append."
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    QueueName = aws_sqs_queue.cnm_inbox_dlq.name
+  }
+
+  tags = {
+    Name = "${local.resource_prefix}-cnm-inbox-dlq-alarm"
+  }
 }
 
 # --- Output: hand this ARN to Cumulus so it publishes CNM-R here ---
@@ -152,6 +233,24 @@ resource "aws_iam_role" "cnm_transform_role" {
 resource "aws_iam_role_policy_attachment" "cnm_transform_basic" {
   role       = aws_iam_role.cnm_transform_role.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "cnm_transform_inbox" {
+  name = "inbox-read"
+  role = aws_iam_role.cnm_transform_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+      ]
+      Resource = aws_sqs_queue.cnm_inbox.arn
+    }]
+  })
 }
 
 resource "aws_iam_role_policy" "cnm_transform_sqs" {

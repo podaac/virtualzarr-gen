@@ -35,6 +35,8 @@ from icechunk_pipeline.source_url_coord import (
     retire_moved_urls,
     reconcile_granule_coords,
     reconcile_source_urls,
+    select_granule_versions,
+    stored_source_urls,
 )
 
 from podaac.collection_config import (
@@ -42,6 +44,7 @@ from podaac.collection_config import (
     DEFAULT_HTTPS_HOST,
     get_collection_config,
     get_granule_coord_spec,
+    get_granule_identity_spec,
     get_preprocess_fn,
     get_store_prefix_https,
     get_store_prefix_s3,
@@ -181,7 +184,7 @@ def build_vds(data_urls, auth, concat_dim="time", data_vars="minimal",
 
 def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix,
                      vcc_store, concat_dim, store_type, url_map=None,
-                     granule_coord_spec=None):
+                     granule_coord_spec=None, identity_fn=None):
     """Append a VDS to a single Icechunk store. Returns count appended.
 
     ``url_map`` maps each incoming concat-dim value to the source URL *as it
@@ -199,7 +202,8 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
     # plan reflects the removal. No-op unless the store already has source_url.
     retired = {"n_retired": 0, "retired": []}
     if url_map:
-        retired = retire_moved_urls(session, url_map, concat_dim=concat_dim)
+        retired = retire_moved_urls(session, url_map, concat_dim=concat_dim,
+                                    identity_fn=identity_fn)
         if retired["n_retired"]:
             logger.info("[%s][%s] Retired %d moved granule step(s) at %s=%s",
                         collection, store_type, retired["n_retired"],
@@ -259,6 +263,21 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
     preprocess_fn = get_preprocess_fn(config)
     open_kwargs = virtual_open_kwargs(config)
     granule_coord_spec = get_granule_coord_spec(config)
+    identity_spec = get_granule_identity_spec(config)
+    identity_fn = identity_spec["key"] if identity_spec else None
+    s3_prefix = store_prefix_override or get_store_prefix_s3(collection)
+
+    if identity_spec:
+        # Several versions of one granule: keep the newest in the batch and
+        # never let an older one replace a newer version already stored.
+        stored = stored_source_urls(
+            icechunk.s3_storage(bucket=store_bucket, prefix=s3_prefix, region="us-west-2"),
+            concat_dim,
+        )
+        granule_urls = select_granule_versions(granule_urls, identity_spec, stored)
+        if not granule_urls:
+            logger.info("[%s] Nothing to write: every granule is superseded.", collection)
+            return
 
     logger.info("[%s] Building VDS for %d granule(s)...", collection, len(granule_urls))
     vds_s3, source_bucket = build_vds(
@@ -284,7 +303,6 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
     )
 
     # S3 store
-    s3_prefix = store_prefix_override or get_store_prefix_s3(collection)
     vcc_s3_prefix = f"s3://{source_bucket}/"
     _append_to_store(
         collection, vds_s3, store_bucket, s3_prefix,
@@ -294,6 +312,7 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
         store_type="s3",
         url_map=url_map_s3,
         granule_coord_spec=granule_coord_spec,
+        identity_fn=identity_fn,
     )
 
     # HTTPS store
@@ -312,6 +331,7 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
         store_type="https",
         url_map=url_map_https,
         granule_coord_spec=granule_coord_spec,
+        identity_fn=identity_fn,
     )
 
 
