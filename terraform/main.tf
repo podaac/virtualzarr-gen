@@ -265,6 +265,14 @@ resource "aws_autoscaling_group" "app-ag" {
     value               = true
     propagate_at_launch = true
   }
+
+  # ECS managed scaling owns the instance count (0 when idle, 1 while a task
+  # runs). Without this, any `terraform apply` while an instance exists resets
+  # desired_capacity to 0 and terminates it, killing (exit 137) a running task
+  # or one just placed on the dying instance.
+  lifecycle {
+    ignore_changes = [desired_capacity]
+  }
 }
 
 resource "aws_ecs_capacity_provider" "app_cap_provider" {
