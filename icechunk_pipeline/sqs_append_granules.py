@@ -48,7 +48,12 @@ from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
 import virtualizarr as vz
 
-from icechunk_pipeline.icechunk_append import read_store_coordinate, build_write_plan, apply_write_plan
+from icechunk_pipeline.icechunk_append import (
+    apply_write_plan,
+    build_write_plan,
+    dedupe_urls,
+    read_store_coordinate,
+)
 from icechunk_pipeline.source_url_coord import (
     url_map_from_granules,
     retire_moved_urls,
@@ -168,6 +173,7 @@ def parse_and_group_messages(messages):
 
 
 def append_to_collection(collection, granule_urls, store_bucket, auth):
+    granule_urls = dedupe_urls(granule_urls)
     config = get_collection_config(collection)
     concat_dim = config["concat_dim"]
     data_vars = config["data_vars"]

@@ -50,6 +50,20 @@ import virtualizarr  # noqa: F401  -- registers the `.vz` dataset accessor
 logger = logging.getLogger(__name__)
 
 
+def dedupe_urls(urls):
+    """Drop repeated granule URLs, keeping the first occurrence and the order.
+
+    The same granule can arrive more than once in a batch (a re-sent
+    notification, or a retried message grouped with its replacement). Two copies
+    of one granule share a coordinate value, and build_write_plan rejects
+    duplicate coordinates, so one repeat would fail the whole batch.
+    """
+    unique = list(dict.fromkeys(urls))
+    if len(unique) != len(urls):
+        logger.info("dropped %d repeated granule URL(s) from the batch", len(urls) - len(unique))
+    return unique
+
+
 class NonRegularGridError(ValueError):
     """An insert was required but an array's chunk grid cannot be shifted
     cheaply (not regular, or chunk size != 1 along the append dimension)."""

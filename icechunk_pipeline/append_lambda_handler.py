@@ -29,7 +29,12 @@ from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
 import virtualizarr as vz
 
-from icechunk_pipeline.icechunk_append import read_store_coordinate, build_write_plan, apply_write_plan
+from icechunk_pipeline.icechunk_append import (
+    apply_write_plan,
+    build_write_plan,
+    dedupe_urls,
+    read_store_coordinate,
+)
 from icechunk_pipeline.source_url_coord import (
     url_map_from_granules,
     retire_moved_urls,
@@ -256,6 +261,7 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
 
 def append_to_collection(collection, granule_urls, store_bucket, auth,
                          store_prefix_override=None):
+    granule_urls = dedupe_urls(granule_urls)
     config = get_collection_config(collection)
     concat_dim = config["concat_dim"]
     data_vars = config["data_vars"]
@@ -335,6 +341,137 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
     )
 
 
+# --- What happens to a message that fails -----------------------------------
+# * Errors that can never succeed on retry (the data itself is wrong: duplicate
+#   coordinates, an unshiftable grid, a malformed message) are sent straight to
+#   the DLQ, rather than failing identically maxReceiveCount times.
+# * Anything else (throttling, network, a commit conflict) is retried, but after
+#   RETRY_VISIBILITY_SECONDS instead of the queue's 900 s visibility timeout.
+# ValueError covers NonRegularGridError. Keep this list short: dead-lettering a
+# message that would have worked on retry is the costly mistake.
+PERMANENT_ERRORS = (ValueError,)
+RETRY_VISIBILITY_SECONDS = 30
+
+_sqs_client = None
+_dlq_urls = {}  # source queue url -> dead-letter queue url (or None)
+
+
+def _sqs():
+    global _sqs_client
+    if _sqs_client is None:
+        _sqs_client = boto3.client("sqs")
+    return _sqs_client
+
+
+def _queue_url_from_arn(arn):
+    """arn:aws:sqs:<region>:<account>:<name> -> the queue's URL."""
+    _, _, _, region, account, name = arn.split(":", 5)
+    return f"https://sqs.{region}.amazonaws.com/{account}/{name}"
+
+
+def _dead_letter_queue_url(queue_url):
+    """The DLQ named by the queue's redrive policy (looked up once)."""
+    if queue_url not in _dlq_urls:
+        attrs = _sqs().get_queue_attributes(
+            QueueUrl=queue_url, AttributeNames=["RedrivePolicy"],
+        ).get("Attributes", {})
+        target = json.loads(attrs.get("RedrivePolicy", "{}")).get("deadLetterTargetArn")
+        _dlq_urls[queue_url] = _queue_url_from_arn(target) if target else None
+    return _dlq_urls[queue_url]
+
+
+def _send_to_dead_letter_queue(record, collection, exc):
+    """Move one message to the DLQ now. Returns True only if it was moved."""
+    try:
+        dlq_url = _dead_letter_queue_url(_queue_url_from_arn(record["eventSourceARN"]))
+        if not dlq_url:
+            return False
+        group_id = (record.get("attributes") or {}).get("MessageGroupId") or collection or "unknown"
+        _sqs().send_message(
+            QueueUrl=dlq_url,
+            MessageBody=record["body"],
+            MessageGroupId=group_id,
+            # Unique per message: content-based dedup would merge identical bodies.
+            MessageDeduplicationId=record["messageId"],
+            MessageAttributes={"FailureReason": {
+                "DataType": "String",
+                "StringValue": f"{type(exc).__name__}: {exc}"[:250],
+            }},
+        )
+        return True
+    except Exception:
+        logger.exception("Could not dead-letter message %s; it will be retried.",
+                         record.get("messageId"))
+        return False
+
+
+def _retry_soon(record):
+    """Make a failed message visible again in RETRY_VISIBILITY_SECONDS."""
+    try:
+        _sqs().change_message_visibility(
+            QueueUrl=_queue_url_from_arn(record["eventSourceARN"]),
+            ReceiptHandle=record["receiptHandle"],
+            VisibilityTimeout=RETRY_VISIBILITY_SECONDS,
+        )
+    except Exception:
+        # Falls back to the queue's own (longer) timeout; still retried.
+        logger.warning("Could not shorten the retry wait for message %s.",
+                       record.get("messageId"), exc_info=True)
+
+
+def _should_report_failure(record, collection, exc):
+    """Dispose of a failed message; True means report it so SQS retries it."""
+    if isinstance(exc, PERMANENT_ERRORS):
+        if _send_to_dead_letter_queue(record, collection, exc):
+            logger.error("[%s] Message %s can never succeed (%s); dead-lettered now.",
+                         collection, record.get("messageId"), exc)
+            return False  # moved to the DLQ; let SQS delete it from the source queue
+    _retry_soon(record)
+    return True
+
+
+# Stop retrying messages one at a time when this little time is left, so the
+# invocation returns its failures instead of timing out (a timeout would fail
+# the whole batch, including messages that already succeeded).
+MIN_SECONDS_FOR_ONE_RETRY = 150
+
+
+def _retry_messages_individually(collection, group, store_bucket, auth, context, batch_exc):
+    """Re-run a failed batch one message at a time; return {id: exception}.
+
+    Only the messages that still fail appear in the result. An exception of None
+    means "not attempted (out of time)": retry it, don't classify it.
+
+    A single bad granule fails the whole collection's batch (e.g. duplicate
+    coordinates), taking down good messages with it. Retrying separately
+    isolates the bad one, so only it is retried and eventually dead-lettered.
+    Appends are idempotent, so repeating work from the failed batch is safe.
+    """
+    messages = group["messages"]
+    if len(messages) <= 1:
+        return {mid: batch_exc for mid, _ in messages}  # nothing to isolate
+
+    logger.info("[%s] Batch failed; retrying %d message(s) individually.",
+                collection, len(messages))
+    failed = {}
+    for index, (message_id, granules) in enumerate(messages):
+        remaining_ms = context.get_remaining_time_in_millis() if context else None
+        if remaining_ms is not None and remaining_ms < MIN_SECONDS_FOR_ONE_RETRY * 1000:
+            logger.warning("[%s] Low on time; leaving %d message(s) for redelivery.",
+                           collection, len(messages) - index)
+            failed.update({mid: None for mid, _ in messages[index:]})
+            break
+        try:
+            append_to_collection(
+                collection, granules, store_bucket, auth,
+                store_prefix_override=group["store_prefix"],
+            )
+        except Exception as exc:
+            logger.exception("[%s] Message %s failed on its own.", collection, message_id)
+            failed[message_id] = exc
+    return failed
+
+
 def handler(event, context):
     """Lambda entry point. Receives an SQS event with a batch of messages.
 
@@ -360,8 +497,9 @@ def handler(event, context):
     logger.info("Received %d SQS record(s)", len(records))
 
     # Group records by collection, preserving message ids for failure reporting.
-    groups = {}  # collection -> {"granules": [...], "message_ids": [...], "store_prefix": str|None}
-    parse_failures = []  # message ids we could not even parse
+    groups = {}  # collection -> {"granules", "messages": [(id, granules)], "store_prefix"}
+    records_by_id = {r["messageId"]: r for r in records}
+    parse_failures = []  # (record, error) for messages we could not even parse
 
     for record in records:
         message_id = record["messageId"]
@@ -371,17 +509,21 @@ def handler(event, context):
             granules = body["granules"]
         except (json.JSONDecodeError, KeyError) as exc:
             logger.error("Malformed message %s: %s", message_id, exc)
-            parse_failures.append(message_id)
+            parse_failures.append((record, ValueError(f"malformed message: {exc}")))
             continue
 
         group = groups.setdefault(
             msg_collection,
-            {"granules": [], "message_ids": [], "store_prefix": body.get("store_prefix")},
+            {"granules": [], "messages": [], "store_prefix": body.get("store_prefix")},
         )
         group["granules"].extend(granules)
-        group["message_ids"].append(message_id)
+        group["messages"].append((message_id, list(granules)))
 
-    batch_item_failures = [{"itemIdentifier": mid} for mid in parse_failures]
+    batch_item_failures = []
+    for record, exc in parse_failures:
+        # A message that can't be parsed can never succeed: dead-letter it now.
+        if _should_report_failure(record, None, exc):
+            batch_item_failures.append({"itemIdentifier": record["messageId"]})
 
     for collection, group in groups.items():
         granules = group["granules"]
@@ -393,12 +535,19 @@ def handler(event, context):
                 collection, granules, store_bucket, auth,
                 store_prefix_override=group["store_prefix"],
             )
-        except Exception:
-            # Fail only this collection's messages; the idempotency guard makes
-            # the retry safe even if one of the two stores was already updated.
-            logger.exception("[%s] Append failed; will retry these messages.", collection)
-            batch_item_failures.extend(
-                {"itemIdentifier": mid} for mid in group["message_ids"]
+        except Exception as exc:
+            # Don't fail every message for the collection because of one bad
+            # granule: retry them separately and act only on those that still
+            # fail. The idempotency guard makes repeating work safe even if one
+            # of the two stores was already updated.
+            logger.exception("[%s] Append failed for the batch.", collection)
+            failed = _retry_messages_individually(
+                collection, group, store_bucket, auth, context, exc,
             )
+            logger.info("[%s] %d of %d message(s) did not succeed.",
+                        collection, len(failed), len(group["messages"]))
+            for mid, message_exc in failed.items():
+                if _should_report_failure(records_by_id[mid], collection, message_exc):
+                    batch_item_failures.append({"itemIdentifier": mid})
 
     return {"batchItemFailures": batch_item_failures}

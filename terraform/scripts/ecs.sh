@@ -27,20 +27,38 @@ echo "$SWAPFILE swap swap defaults 0 0" >> /etc/fstab
 # `systemctl stop ecs` either; that would cancel the queued boot-time start job.
 # (Plain $var only: this file is a Terraform template.)
 
-# Floor: lets the associations start and finish (observed end: ~150 s uptime).
-sleep 240
-
-# Then wait out any setup still running, capped so a stuck process can't block
-# the instance from ever joining the cluster.
+# 1) Wait for the IDM setup script to start (normally ~30 s after boot), but
+#    not forever: the association may not run on every instance.
+seen=0
 waited=0
-while pgrep -f 'install_idm_client|ipa-client-install' >/dev/null || pgrep -x 'dnf|rpm' >/dev/null; do
-  if [ "$waited" -ge 360 ]; then
-    echo "boot-time setup still running after 360 s extra; registering anyway"
+while [ "$waited" -lt 90 ]; do
+  if pgrep -f 'install_idm_client' >/dev/null; then
+    seen=1
     break
   fi
-  sleep 5
-  waited=$((waited + 5))
+  sleep 3
+  waited=$((waited + 3))
 done
+
+# 2) Wait until the setup (and any package-manager work) is done, and has stayed
+#    done for 15 s in a row (a reload can follow the last process exiting).
+#    Capped so a stuck process can't keep the instance out of the cluster.
+quiet=0
+waited=0
+while [ "$quiet" -lt 15 ]; do
+  if pgrep -f 'install_idm_client|ipa-client-install' >/dev/null || pgrep -x 'dnf|rpm' >/dev/null; then
+    quiet=0
+  else
+    quiet=$((quiet + 3))
+  fi
+  if [ "$waited" -ge 300 ]; then
+    echo "boot-time setup still running after 300 s; registering anyway"
+    break
+  fi
+  sleep 3
+  waited=$((waited + 3))
+done
+echo "boot-time setup wait done: setup seen=$seen, waited=$waited s after it started"
 
 # --- ECS agent bootstrap ---
 echo "ECS_CLUSTER=${ecs_cluster}" > /etc/ecs/ecs.config

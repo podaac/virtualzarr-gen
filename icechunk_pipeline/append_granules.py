@@ -40,7 +40,12 @@ from obstore.store import S3Store
 from obspec_utils.registry import ObjectStoreRegistry
 import virtualizarr as vz
 
-from icechunk_pipeline.icechunk_append import read_store_coordinate, build_write_plan, apply_write_plan
+from icechunk_pipeline.icechunk_append import (
+    apply_write_plan,
+    build_write_plan,
+    dedupe_urls,
+    read_store_coordinate,
+)
 from icechunk_pipeline.source_url_coord import (
     url_map_from_granules,
     retire_moved_urls,
@@ -196,7 +201,7 @@ def main():
     granule_coord_spec = get_granule_coord_spec(config)
     identity_spec = get_granule_identity_spec(config)
 
-    granule_urls = load_granule_urls(args.granule_file, args.granules)
+    granule_urls = dedupe_urls(load_granule_urls(args.granule_file, args.granules))
     if not granule_urls:
         logging.error("No granule URLs provided.")
         sys.exit(1)

@@ -190,15 +190,26 @@ resource "aws_iam_role_policy" "append_lambda_sqs" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "sqs:ReceiveMessage",
-        "sqs:DeleteMessage",
-        "sqs:GetQueueAttributes",
-      ]
-      Resource = aws_sqs_queue.append_granule.arn
-    }]
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+          # Lets the handler shorten the retry wait for a failed message.
+          "sqs:ChangeMessageVisibility",
+        ]
+        Resource = aws_sqs_queue.append_granule.arn
+      },
+      {
+        # Lets the handler dead-letter a message that can never succeed,
+        # instead of waiting for it to fail maxReceiveCount times.
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.append_granule_dlq.arn
+      },
+    ]
   })
 }
 

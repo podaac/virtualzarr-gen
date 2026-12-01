@@ -34,6 +34,37 @@ STAGES = {
 RESOURCE_PREFIX = "service-virtualzarr-gen"
 
 
+def prewarm_capacity(stage):
+    """Start the EC2 instance now instead of waiting for managed scaling.
+
+    ECS managed scaling only adds an instance ~2 minutes after a task is
+    submitted (its alarm delay). Setting the group's desired capacity to 1 first
+    lets the instance boot while the task waits, saving that time. The Terraform
+    group ignores desired_capacity, so a deploy won't undo this. Best-effort: on
+    any error the task still starts, via managed scaling, just later.
+    """
+    asg_name = f"{RESOURCE_PREFIX}-{stage}-app-asg"
+    try:
+        autoscaling = boto3.client("autoscaling", region_name="us-west-2")
+        groups = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[asg_name])
+        if not groups["AutoScalingGroups"]:
+            print(f"Pre-warm skipped: group {asg_name} not found")
+            return
+        group = groups["AutoScalingGroups"][0]
+        if group["DesiredCapacity"] >= 1:
+            print(f"Pre-warm: {asg_name} already has desired capacity {group['DesiredCapacity']}")
+            return
+        if group["MaxSize"] < 1:
+            print(f"Pre-warm skipped: {asg_name} max size is {group['MaxSize']}")
+            return
+        autoscaling.set_desired_capacity(
+            AutoScalingGroupName=asg_name, DesiredCapacity=1, HonorCooldown=False
+        )
+        print(f"Pre-warm: started an instance in {asg_name} (desired capacity 0 -> 1)")
+    except Exception as exc:  # noqa: BLE001 - never block the task on this
+        print(f"Pre-warm skipped ({exc}); managed scaling will add the instance", file=sys.stderr)
+
+
 def run_task(args):
     stage_config = STAGES[args.stage]
     cluster = f"{RESOURCE_PREFIX}-{args.stage}-cluster"
@@ -87,6 +118,9 @@ def run_task(args):
     print(f"Stage:           {args.stage}")
     print(f"Output bucket:   {args.output_bucket or '(stage default)'}")
     print()
+
+    if not args.no_prewarm:
+        prewarm_capacity(args.stage)
 
     response = ecs.run_task(
         cluster=cluster,
@@ -144,6 +178,8 @@ def main():
     parser.add_argument("--cpu-count", type=int, default=96, help="Number of Dask workers")
     parser.add_argument("--memory-limit", default="6GB", help="Memory limit per worker")
     parser.add_argument("--batch-size", type=int, default=960, help="Batch size")
+    parser.add_argument("--no-prewarm", action="store_true",
+                        help="Don't start the EC2 instance before submitting the task (wait for managed scaling instead)")
 
     args = parser.parse_args()
     run_task(args)
