@@ -18,9 +18,14 @@ echo "$SWAPFILE swap swap defaults 0 0" >> /etc/fstab
 # NGAP SSM associations (notably PIV-IDM-Setup, a FreeIPA client install) start
 # ~30 s after boot and run up to ~2 min, reloading systemd and SELinux policy.
 # A task placed on the instance during that window is killed (exit 137, no
-# reason). The agent only registers once started, so keep it down until the
-# setup is done. (Plain $var only: this file is a Terraform template.)
-systemctl stop ecs 2>/dev/null || true
+# reason). The agent only registers once started, and ecs.service is ordered
+# After=cloud-final.service (verified on a live instance), so simply not
+# finishing this script keeps the instance out of the cluster.
+#
+# Do NOT run `systemctl start ecs` (or wait on it) from here: its job waits for
+# cloud-final, which waits for this script, which deadlocks the instance. Do not
+# `systemctl stop ecs` either; that would cancel the queued boot-time start job.
+# (Plain $var only: this file is a Terraform template.)
 
 # Floor: lets the associations start and finish (observed end: ~150 s uptime).
 sleep 240
@@ -39,4 +44,4 @@ done
 
 # --- ECS agent bootstrap ---
 echo "ECS_CLUSTER=${ecs_cluster}" > /etc/ecs/ecs.config
-systemctl start ecs
+# ecs.service starts by itself once this script (cloud-final) completes.
