@@ -6,3 +6,7 @@ output_bucket = ["podaac-uat-services-cloud-optimizer", "simon-vds-staging", "po
 image_name = "ghcr.io/podaac/virtualzarr-gen:uat"
 #image_name = "ghcr.io/podaac/virtualzarr-gen:0.4.0a202611231926"
 ssm_cnm_publisher_principals_name = "/service/virtualzarr-gen/cnm-publisher-principals"
+# Also feed the UAT inbox from the OPS CNM-R topic. Needs the OPS topic policy to allow
+# this account to subscribe (statement AllowCrossAccountSubscribe; added by hand in OPS,
+# later by `terraform apply` in OPS) and the SSM parameter below to exist in this account.
+ssm_external_cnm_topic_arn_name = "/service/virtualzarr-gen/external-cnm-topic-arn"

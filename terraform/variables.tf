@@ -81,6 +81,33 @@ variable "ssm_cnm_publisher_principals_name" {
   default     = ""
 }
 
+# --- Cross-account CNM-R feed (e.g. the OPS topic -> the UAT inbox queue) ---
+# Both variables default to "" = off, so nothing changes until you set them.
+#
+# OPS (topic owner) side: SSM parameter with comma-separated principal ARNs that
+# may SUBSCRIBE to this stage's CNM-R topic (typically the UAT account root).
+# They may only subscribe an SQS queue named service-virtualzarr-gen-*-cnm-inbox.
+#   aws ssm put-parameter --region us-west-2 --type StringList \
+#     --name /service/virtualzarr-gen/cnm-subscriber-principals \
+#     --value "arn:aws:iam::<UAT account id>:root"
+variable "ssm_cnm_subscriber_principals_name" {
+  description = "SSM parameter name with comma-separated principal ARNs allowed to subscribe to the CNM-R topic. Empty = no cross-account subscribers."
+  type        = string
+  default     = ""
+}
+
+# UAT (subscriber) side: SSM parameter holding the ARN of another account's CNM-R
+# topic to feed this stage's inbox queue from. Deploy the topic owner's stage
+# first: the Subscribe call is refused until their topic policy allows it.
+#   aws ssm put-parameter --region us-west-2 --type String \
+#     --name /service/virtualzarr-gen/external-cnm-topic-arn \
+#     --value "arn:aws:sns:us-west-2:<OPS account id>:service-virtualzarr-gen-ops-cnm-response"
+variable "ssm_external_cnm_topic_arn_name" {
+  description = "SSM parameter name with the ARN of an external (other-account) CNM-R topic to subscribe the inbox queue to. Empty = off."
+  type        = string
+  default     = ""
+}
+
 variable "cnm_collection_allowlist" {
   description = "Comma-separated list of collection short names to process. Empty = all collections."
   type        = string
