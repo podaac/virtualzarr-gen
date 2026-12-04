@@ -29,8 +29,7 @@ packages = [
 
 [tool.poetry.group.dev.dependencies]
 pytest = "*"
-flake8 = "^7.0.0"
-pylint = "^4.0.3"
+ruff = "^0.8"
 
 # Runtime for the append Lambda container image (Dockerfile `lambda` target).
 [tool.poetry.group.lambda]
@@ -38,6 +37,16 @@ optional = true
 
 [tool.poetry.group.lambda.dependencies]
 awslambdaric = "*"
+
+[tool.ruff]
+line-length = 180
+target-version = "py312"
+extend-exclude = ["archive"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, isort, bugbear, pylint-equivalent rules
+select = ["E", "W", "F", "I", "B", "PL"]
+ignore = ["PLW0603", "PLR0913", "PLR0912", "PLR0915", "PLR2004"]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

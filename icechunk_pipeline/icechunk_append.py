@@ -43,9 +43,9 @@ import logging
 from dataclasses import dataclass, field
 
 import numpy as np
+import virtualizarr  # noqa: F401  -- registers the `.vz` dataset accessor
 import xarray as xr
 import zarr
-import virtualizarr  # noqa: F401  -- registers the `.vz` dataset accessor
 
 logger = logging.getLogger(__name__)
 
@@ -410,14 +410,14 @@ def delete_coordinates(session, values, dimension: str = "time") -> dict:
         return fwd, bwd
 
     # Close the gaps first (on the full-length array), then shrink.
-    for path, arr, axis in time_arrays:
+    for path, _arr, axis in time_arrays:
         if path == f"/{dimension}":
             continue
         fwd, bwd = make_fwd_bwd(axis)
         logger.info("reindex %s to drop %d coordinate(s)", path, n_delete)
         session.reindex_array(path, forward=fwd, backward=bwd)
 
-    for path, arr, axis in time_arrays:
+    for _path, arr, axis in time_arrays:
         new_shape = list(arr.shape)
         new_shape[axis] = new_len
         arr.resize(tuple(new_shape))

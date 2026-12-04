@@ -6,9 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- Icechunk virtual store generation (`podaac/generate_vds_icechunk.py`, `generate-vds-icechunk` entrypoint) with per-collection settings centralized in `podaac/collection_config.py`
+- Append pipeline: SQS-triggered append Lambda (`icechunk_pipeline/append_lambda_handler.py`, `icechunk_append.py`, `source_url_coord.py`) with `terraform/append_lambda.tf`; docs in `APPEND_README.md` and `docs/APPEND_ARCHITECTURE.md`
+- CNM transform Lambda (`terraform/cnm_transform_lambda.py` / `.tf`) and new Terraform variables/locals
+- Unit test suite in `tests/` (`pytest.ini` runs only these offline tests)
+- Ruff configuration (`[tool.ruff]` in `pyproject.toml`) for linting
 ### Changed
+- Dockerfile is now multi-stage with `ecs` (default generation image) and `lambda` (append) targets; updated `wrapper.sh`, `terraform/scripts/ecs.sh`, workflows, tfvars, `README.md`, `pyproject.toml` and `poetry.lock`
+- Replaced flake8 and pylint with ruff; applied ruff auto-fixes and minor cleanups in `icechunk_append.py` and `terraform/sync_lambda.py`
 ### Deprecated 
 ### Removed
+- Removed `.flake8`, `.pylintrc`, `requirements.txt`, the legacy generators (`generate_vds_s3*.py`, `s3_to_https.py`) and the old notebooks
+- Moved non-production files into the git-ignored `archive/` folder: maintenance CLIs (`append_granules`, `sqs_append_granules`, `audit_store`, `compact_store`, `delete_granules`, `backfill_source_urls`, `demo_append_stages`, `vz2_icechunk2_OSTIA`), operator scripts (`trigger_task.py`, `redrive_dlq_cross_account.py`), demo notebooks and the manual e2e/perf tests
 ### Fixed
 ### Security
 

@@ -23,11 +23,11 @@ from urllib.parse import urlparse
 import boto3
 import earthaccess
 import icechunk
+import virtualizarr as vz
 import xarray as xr
+from obspec_utils.registry import ObjectStoreRegistry
 from obstore.auth.earthdata import NasaEarthdataCredentialProvider
 from obstore.store import S3Store
-from obspec_utils.registry import ObjectStoreRegistry
-import virtualizarr as vz
 
 from icechunk_pipeline.icechunk_append import (
     apply_write_plan,
@@ -36,14 +36,13 @@ from icechunk_pipeline.icechunk_append import (
     read_store_coordinate,
 )
 from icechunk_pipeline.source_url_coord import (
-    url_map_from_granules,
-    retire_moved_urls,
     reconcile_granule_coords,
     reconcile_source_urls,
+    retire_moved_urls,
     select_granule_versions,
     stored_source_urls,
+    url_map_from_granules,
 )
-
 from podaac.collection_config import (
     BUCKET_TO_HOST,
     DEFAULT_HTTPS_HOST,

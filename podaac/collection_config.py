@@ -36,7 +36,6 @@ from datetime import datetime
 
 import numpy as np
 
-
 # ---------------------------------------------------------------------------
 # Host / URL helpers (shared by generation + append)
 # ---------------------------------------------------------------------------

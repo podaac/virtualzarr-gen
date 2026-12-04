@@ -1,163 +1,196 @@
 # Append Pipeline Architecture
 
-How a published granule becomes an appended step in an Icechunk v2 virtual Zarr
-store. Covers the AWS wiring, the per-invocation handler logic, and the
-correctness properties the design relies on.
+How a published granule becomes a step in an Icechunk v2 virtual Zarr store.
+Covers the AWS wiring, the per-invocation handler logic, and the correctness
+properties the design relies on.
 
 **Audience:** engineers maintaining the append + generation pipeline.
 
 Related code:
-- `append_lambda_handler.py` — the append Lambda
-- `terraform/cnm_transform_lambda.tf` — owned SNS topic + transform Lambda
-- `terraform/append_lambda.tf` — SQS FIFO, DLQ, append Lambda, ECR image
-- `podaac/collection_config.py` — per-collection settings + store paths
-- `icechunk_pipeline/tests/` — e2e tests driving the live pipeline
+- `terraform/cnm_transform_lambda.py` / `.tf`: owned SNS topic, inbox queue, transform Lambda
+- `terraform/append_lambda.tf`: SQS FIFO, DLQ, append Lambda, ECR image
+- `icechunk_pipeline/append_lambda_handler.py`: the append Lambda (orchestration, failure handling)
+- `icechunk_pipeline/icechunk_append.py`: write planner (append / insert / in-place) and delete
+- `icechunk_pipeline/source_url_coord.py`: `source_url` coordinate, moved-granule retirement, derived per-step coords
+- `podaac/collection_config.py`: per-collection settings, store paths, granule identity/coord specs
+- `tests/`: offline unit tests (`pytest`)
 
 ---
 
 ## 1. High-level AWS flow
 
-Granules reach the queue two ways: production CNM-R from Cumulus (via the owned
-SNS topic + transform Lambda), or direct SQS sends from tests/manual tools
-(which skip SNS and the transform entirely).
-
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                          INGESTION TRIGGER (two ways)                          │
-└─────────────────────────────────────────────────────────────────────────────┘
-
-  (A) PRODUCTION                                   (B) TEST / MANUAL
-  ┌──────────────────┐                             ┌───────────────────────────┐
-  │ Cumulus          │                             │ test_e2e_* / trigger /     │
-  │ (publishes CNM-R)│                             │ manual sqs.send_message    │
-  └────────┬─────────┘                             └──────────────┬────────────┘
-           │ SNS:Publish                                          │ (skips SNS +
-           ▼                                                      │  transform)
-  ┌──────────────────────────────────┐                           │
-  │ SNS topic (WE OWN)               │                            │
-  │ service-virtualzarr-gen-sit-     │                            │
-  │ cnm-response                     │                            │
-  │  policy: AllowPublish            │                            │
-  └────────┬─────────────────────────┘                           │
-           │ protocol: lambda                                     │
-           ▼                                                      │
-  ┌──────────────────────────────────┐                           │
-  │ cnm-transform Lambda (zip)       │                            │
-  │  • drop non-SUCCESS              │                            │
-  │  • allowlist filter              │                            │
-  │  • CNM-R → {collection,granules} │                            │
-  │  • MessageGroupId = collection   │                            │
-  └────────┬─────────────────────────┘                           │
-           │ sqs.send_message                                     │
-           └───────────────┬──────────────────────────────────────┘
-                           ▼
-         ┌───────────────────────────────────────────┐
-         │ SQS FIFO queue                            │
-         │ ...-append-granule.fifo                   │
-         │  • per-collection ordering (GroupId)      │
-         │  • batch_size 10, maxConcurrency per coll │
-         └────────┬──────────────────────────────────┘
-                  │ event source mapping
-                  │ (ReportBatchItemFailures)
-                  ▼
-         ┌───────────────────────────────────────────┐
-         │ append Lambda (container image, ECR)      │  ◀── EARTHDATA_* env (EDL creds)
-         │ append_lambda_handler.handler             │  ◀── STORE_BUCKET env
-         └────────┬──────────────────────────────────┘
-                  │
-    ┌─────────────┴──────────────┐  partial failures
-    │ success → SQS deletes msg  │──────────────┐
-    └────────────────────────────┘              ▼
-                  │                    ┌──────────────────────┐
-                  │                    │ retry ≤3 → DLQ.fifo   │
-                  ▼                    │ + CloudWatch alarm    │
-      ┌─────────────────────────┐     └──────────────────────┘
-      │ Icechunk stores (S3)    │
-      │ {coll}.icechunk_v2.s3/  │
-      │ {coll}.icechunk_v2.https/│
-      └─────────────────────────┘
+  Cumulus (publishes CNM-R)
+        │ SNS:Publish
+        ▼
+  SNS topic (owned)  service-virtualzarr-gen-{stage}-cnm-response
+        │  (an external CNM-R topic can also subscribe, see ssm_external_cnm_topic_arn_name)
+        ▼
+  cnm-inbox  (standard SQS)  ──3 failed receives──▶  cnm-inbox-dlq  + CloudWatch alarm
+        │  batch 10, ReportBatchItemFailures
+        ▼
+  cnm-transform Lambda (zip)
+   • drop non-SUCCESS CNM-R
+   • collection allowlist filter
+   • keep type == "data" files, https://… → s3://…
+   • send {collection, granules}, MessageGroupId = collection
+        │ sqs.send_message
+        ▼
+  append-granule.fifo   (content-based dedup, visibility timeout 900 s)
+        │ event source mapping: batch 10, ReportBatchItemFailures,
+        │ maximum_concurrency = append_lambda_max_concurrency
+        ▼
+  append Lambda (container image from ECR, 15 min, 3 GB)
+   append_lambda_handler.handler           ◀── SSM → EARTHDATA_* credentials
+        │                                  ◀── STORE_BUCKET env
+        ├── success ──▶ SQS deletes message
+        ├── permanent error (ValueError) ──▶ sent straight to append-granule-dlq.fifo
+        └── other error ──▶ retried after 30 s; after 3 receives ──▶ DLQ + alarm
+        │
+        ▼
+  Icechunk stores on S3, two per collection
+   virtual_collections/{coll}/{coll}.icechunk_v2.s3/
+   virtual_collections/{coll}/{coll}.icechunk_v2.https/
 ```
+
+Tests and manual tools can skip SNS and the transform Lambda by sending
+`{collection, granules}` directly to the FIFO queue.
 
 ---
 
 ## 2. Inside the append Lambda (per invocation)
 
 ```
-handler(event)
+handler(event, context)
   │
-  ├─ login_earthdata()                      SSM best-effort → fallback to EARTHDATA_* env
+  ├─ login_earthdata()                 SSM params (token, or user+password) → env; fallback to EARTHDATA_* env
   │
-  ├─ group SQS records by collection        (one poll may carry several GroupIds)
-  │     malformed msg → batchItemFailures
+  ├─ parse records, group by collection        (one poll can carry several MessageGroupIds)
+  │     unparseable body → dead-lettered immediately
   │
   └─ for each collection group:
-        append_to_collection(collection, granules, store_prefix_override?)
+        append_to_collection(collection, granules, store_bucket, auth, store_prefix_override?)
           │
-          ├─ get_collection_config(collection)   concat_dim / data_vars / coords / preprocess / sort
+          ├─ dedupe_urls                       same URL twice in a batch → keep first
+          ├─ get_collection_config             concat_dim / data_vars / coords / preprocess /
+          │                                    parser kwargs / granule_coords / granule_identity
+          ├─ [versioned collections] select_granule_versions
+          │     keep newest version per granule in the batch; drop any older than the stored version
+          ├─ build_vds                         vz.open_virtual_mfdataset(decode_times=False), EDL credentials
+          ├─ url_map_from_granules             {encoded concat value → source URL}, one granule at a time
           │
-          ├─ build_vds(granules)                 open_virtual_mfdataset (decode_times=False)
-          │     └─ S3Store + NasaEarthdataCredentialProvider  (reads source granules)
-          │
-          ├─ S3 store   ─┐
-          └─ HTTPS store ─┤   _append_to_store(...)  × 2   (rename_paths for HTTPS)
-                          │
-                          ▼
-          _append_to_store:
-            ├─ open_repo(bucket, prefix)            prefix = override OR get_store_prefix_s3/https(coll)
-            ├─ writable_session("main")
-            ├─ open_zarr(decode_times=False)        ← read existing time axis
-            ├─ _filter_new_along_dim                ← idempotency: drop times already present
-            │     all present → n_new=0 → NO commit (no-op)
-            ├─ monotonicity check                   incoming_min ≤ existing_max → WARN (still appends)
-            ├─ if sort: vds.sortby(concat_dim)       (block-level only)
-            ├─ vds.vz.to_icechunk(append_dim)
-            └─ session.commit(...)                   → verify readonly_session
+          ├─ _append_to_store  (S3 store,    s3:// URLs)
+          └─ _append_to_store  (HTTPS store, URLs rewritten with s3_to_http_url)
 
-        exception in a collection → that collection's message_ids → batchItemFailures (retry)
+_append_to_store:
+   open_repo → writable_session("main")
+   1. retire_moved_urls      same granule re-delivered at a different time → delete the old step
+   2. read_store_coordinate  existing concat values (decode_times=False)
+   3. build_write_plan       classify incoming values: present / new tail / new in the middle
+   4. apply_write_plan       in-place write, append, or insert (see §3)
+   5. reconcile_source_urls  rebuild the source_url coordinate to match the final axis
+   6. reconcile_granule_coords   derived per-step coords (SWOT orbit/cycle/ppass/filename)
+   7. session.commit("<mode> N new, M in-place[, K moved] granule(s) at <ts>")
+   8. open a read-only session and log the verified shape
+   (nothing to write and nothing retired → no commit)
 ```
+
+### Failure handling
+
+When a collection's batch raises, the handler does not fail every message
+blindly:
+
+1. **Isolate.** `_retry_messages_individually` re-runs the group one message at
+   a time, so one bad granule cannot take down good messages. It stops early
+   when under 150 s remain, leaving the rest for redelivery rather than timing
+   out and failing the whole batch.
+2. **Classify.** Errors in `PERMANENT_ERRORS` (`ValueError`, which includes
+   duplicate coordinates and `NonRegularGridError`) can never succeed on retry.
+   Those messages are sent to the DLQ immediately with a `FailureReason`
+   attribute, and SQS then deletes them from the source queue.
+3. **Retry.** Any other error shortens the message's visibility timeout to 30 s
+   (`RETRY_VISIBILITY_SECONDS`) and is reported in `batchItemFailures`. After
+   `maxReceiveCount = 3` receives SQS moves it to the DLQ.
+
+Because writes are idempotent, repeating work is safe, including when the S3
+store committed and the HTTPS store did not.
 
 ---
 
-## 3. Correctness properties
+## 3. The write planner
+
+`build_write_plan` compares incoming concat-dim values with the store's current
+axis. Both sides are in encoded (raw) form, because the VDS and the store are
+both opened with `decode_times=False`.
+
+| Plan mode | Condition | What happens |
+|---|---|---|
+| `append` | every new value is after the store's maximum (or the store is empty) | `to_icechunk(append_dim=…)` of the sorted new block; first write creates the store |
+| `insert` | a new value falls before the maximum or into a gap | arrays are resized to the final length, existing chunks are relabelled to their new positions with `Session.reindex_array` (metadata only), the full sorted coordinate is written, then each granule is region-written into its slot |
+| `region-only` | every value is already present | each granule is rewritten in place by explicit integer index (idempotent overwrite) |
+
+Properties:
+- The axis is kept **sorted and monotonic** without pre-declaring the store's extent.
+- An insert moves no chunk payload. Cost is a manifest update, independent of store size.
+- Inserts need Icechunk ≥ 2.2 and a regular chunk grid with **chunk size 1 along the concat dimension**. Otherwise `NonRegularGridError` is raised before anything is mutated, and the message is dead-lettered.
+- Duplicate coordinates within one incoming batch raise `ValueError`.
+- Present granules are placed by looking the value up in the axis, not with `region="auto"`, to avoid index-matching differences with floating-point time encodings.
+
+`delete_coordinates` is the inverse: it shifts later chunks down with
+`reindex_array`, resizes, and rewrites the coordinate (also metadata only). The
+handler uses it only through `retire_moved_urls`.
+
+---
+
+## 4. Granule identity, reprocessing and `source_url`
+
+Each store carries a materialized `source_url` string coordinate along the
+concat dimension (one step per chunk), giving an exact `time → source URL`
+lookup. It is rebuilt from the final axis after every write, so it is correct
+for append, insert and delete alike.
+
+| Situation | Behavior |
+|---|---|
+| Same granule re-sent, same time | in-place overwrite of that step (idempotent) |
+| Same URL re-delivered at a **different** time | `retire_moved_urls` deletes the old step, then the new one is written in its sorted position |
+| New **version** of a granule (e.g. SWOT product counter `_01` → `_02`), same or shifted time | with `granule_identity` configured, identity (SWOT: cycle, pass) widens "same granule" beyond identical URLs, so the old version's step is retired |
+| **Older** version arriving after a newer one is stored | dropped before writing (`drop_older_versions`) so it cannot overwrite or retire the newer step |
+| Several versions of one granule in one batch | only the newest is written (`latest_versions`) |
+
+Collections can also declare `granule_coords` (SWOT L2: `orbit`, `cycle`,
+`ppass`, `filename`). These are derived from each step's source URL and written
+chunk-size-1 along the concat dimension, so inserts and deletes shift them with
+the data. If any step has no known URL, `reconcile_granule_coords` raises
+`ValueError` and the session is not committed, so a coordinate is never left
+misaligned with the axis.
+
+Identity-based retirement only works on stores that already have `source_url`.
+On a store without it, nothing matches and retirement is a no-op.
+
+---
+
+## 5. Correctness properties
 
 | Concern | Where handled |
 |---|---|
-| **Per-collection ordering** | FIFO `MessageGroupId = collection` (transform Lambda sets it) |
-| **Idempotency** (at-least-once retries) | `_filter_new_along_dim` dedups by `time` value |
-| **Two stores, non-atomic** | S3 + HTTPS committed separately; idempotency makes re-run safe |
-| **Partial failure isolation** | `ReportBatchItemFailures` → only failing collection's msgs retry |
-| **Poison messages** | redrive to DLQ after 3 tries + CloudWatch alarm |
-| **Store path** | `STORE_BUCKET` env + `store_prefix_override` or `get_store_prefix_*(collection)` |
-| **Store must pre-exist** | handler `open_repo` only opens; generation is a separate ECS path |
-| **Credentials** | `EARTHDATA_*` env (manual, SSM fallback); `ignore_changes` keeps them across applies |
+| Per-collection ordering and single writer | FIFO `MessageGroupId = collection`; one in-flight batch per group |
+| Idempotency (at-least-once delivery) | write planner: values already present are rewritten in place, not duplicated |
+| Out-of-order / back-fill | planner `insert` mode keeps the axis sorted |
+| Two stores, non-atomic | S3 and HTTPS committed separately; idempotent re-run repairs a half-applied pair |
+| Partial failure isolation | grouping by collection, per-message retry, `batchItemFailures` |
+| Poison messages | `ValueError` → DLQ at once; others retried then DLQ; DLQ-not-empty alarm |
+| Reprocessing with shifted time or new version | `source_url` + identity spec (§4) |
+| Store path | `STORE_BUCKET` env + `store_prefix` message override, else `get_store_prefix_s3/https(collection)` |
+| Store must pre-exist | `open_repo` only opens; creation is the ECS generation path |
+| Credentials | SSM parameter names in env → resolved at runtime into `EARTHDATA_*`, falling back to env set directly |
 
-### Dedup is by `time` value, not granule name
-`_filter_new_along_dim` compares the incoming `time` coordinate against what the
-store already holds. Both sides are read **undecoded** (`decode_times=False`) so
-raw encoded ints are compared on both sides — decoding one side to `datetime64`
-raises `DTypePromotionError`. Consequences:
-
-- Re-sending the same granule → same `time` → skipped (no-op). Safe to replay.
-- A granule **reprocessed with the same `time` but new data** → **skipped**, old
-  data kept. By-time dedup cannot tell "already have it" from "same timestamp,
-  new bytes". Fixing that needs a rewrite, not an append.
-
-### Ordering: append is append-only
-Icechunk `append_dim` only writes at the **end**; it cannot insert mid-array or
-reorder committed steps.
-
-- **In order** (feed chronologically — FIFO preserves send order): store stays
-  monotonic. This is the normal path.
-- **Out of order / backfill** (a late granule with an earlier `time`): it is
-  appended at the end → non-monotonic `time` axis. The handler logs a WARNING
-  but still appends. `sortby` only sorts the incoming block, never the store.
-  A non-monotonic axis breaks consumer `.sel(time=slice(...))`, `.resample`,
-  `.interp`. Getting a globally sorted store requires **regeneration**, not
-  append.
+Duplicate messages inside the 5-minute window are dropped by the queue's
+content-based deduplication. Beyond that window, idempotency is enforced by the
+planner.
 
 ---
 
-## 4. Store paths
+## 6. Store paths
 
 Resolved as `s3://{STORE_BUCKET}/{prefix}`:
 
@@ -166,37 +199,34 @@ virtual_collections/{collection}/{collection}.icechunk_v2.s3/
 virtual_collections/{collection}/{collection}.icechunk_v2.https/
 ```
 
-- `STORE_BUCKET` = `var.output_bucket[0]` (Lambda env).
-- Prefix precedence: `store_prefix` in the SQS message (tests use this to target
-  scratch stores) → else `get_store_prefix_s3/https(collection)`.
-- The HTTPS prefix is derived from the S3 one by swapping `.s3/` → `.https/`.
-- The **generator** (`podaac/generate_vds_icechunk.py`) uses the *same*
-  `get_store_prefix_*` helpers, so generation and append agree on the path.
+- Prefix precedence: `store_prefix` in the SQS message (used to target scratch stores) → else `get_store_prefix_s3/https(collection)`.
+- When `store_prefix` is given, the HTTPS prefix is derived by swapping `.s3/` → `.https/`.
+- The generator (`podaac/generate_vds_icechunk.py`) uses the same `get_store_prefix_*` helpers, so generation and append agree on paths.
+- The virtual chunk container prefix and credentials host follow the source bucket (`BUCKET_TO_HOST`), e.g. SWOT buckets use a different archive host.
 
 ---
 
-## 5. Boundaries / out of scope for append
+## 7. Boundaries and known limits
 
-- **Generation** — creating the initial store (search all granules → build →
-  sort → write) is a separate ECS pipeline. The append Lambda only *opens* an
-  existing store; appending to a collection with no store fails → DLQ.
-- **Reprocessing / out-of-order reconciliation** — append is append-only and
-  by-time; corrected-but-same-time data and backfills are not reconciled here.
-  Handle by regenerating the collection's store.
-- **Deletes** — the handler never removes steps.
+- **Generation** is a separate ECS pipeline. Appending to a collection with no store fails and goes to the DLQ.
+- **Time-only identity by default.** A collection without `granule_identity` identifies a granule by its concat value alone. A reprocessed granule with the same time but new bytes is overwritten in place; with a different time and a different URL it is treated as a new granule.
+- **Inserts need a chunk-size-1 concat dimension.** Stores written another way cannot take out-of-order granules.
+- **Retries are not instant.** A failed message is retried after 30 s, and a collection's FIFO group is blocked until its failing message is retried or dead-lettered.
+- **Operator tools** (compaction, audit, delete, backfill of `source_url`, redrive) are no longer part of this repo's deployed code; they live in the git-ignored `archive/` folder.
 
 ---
 
-## 6. Testing the live pipeline
+## 8. Testing
 
-Under `icechunk_pipeline/tests/` (all treat the deployed handler as a black box
-reached only through SQS; run on an EC2 in `us-west-2`):
+Offline unit tests live in `tests/` and run with `pytest` (no AWS, Earthdata or
+network):
 
-- `test_e2e_setup_store.py` / `test_e2e_send_sqs.py` / `test_e2e_verify_store.py`
-  — single-collection create / send / verify.
-- `test_e2e_all_scenarios.py` — single collection through CREATE → TAIL-APPEND →
-  IDEMPOTENT → GAP-INSERT on a scratch store.
-- `test_e2e_multi_collection.py` — **multiple** collections at once. `--create`
-  self-bootstraps a scratch store per collection, appends via SQS, asserts step
-  growth + S3/HTTPS parity + monotonicity, then cleans up. `--shuffle` sends out
-  of order to demonstrate the warn-and-append behavior (ordering informational).
+| File | Covers |
+|---|---|
+| `test_append_planner.py` | write planning, append / insert / in-place, delete |
+| `test_append_lambda_internals.py`, `test_append_handler_fallback.py` | handler grouping, failure classification, per-message retry |
+| `test_source_url_coord.py` | `source_url`, moved-granule retirement, derived coords |
+| `test_collection_config.py` | collection settings, identity/version specs |
+| `test_swot_l2_local.py` | local end-to-end build of the SWOT L2 recipe from synthetic files |
+| `test_cnm_transform_lambda.py` | CNM-R parsing, filtering, URI conversion |
+| `test_generate_vds_icechunk.py` | generation entrypoint |

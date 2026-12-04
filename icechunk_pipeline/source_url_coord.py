@@ -424,9 +424,12 @@ def _selftest():
     import tempfile
 
     from icechunk_append import (
-        read_store_coordinate, build_write_plan, apply_write_plan,
+        apply_write_plan,
+        build_write_plan,
         delete_coordinates,
+        read_store_coordinate,
     )
+
     # reuse the synthetic VDS/repo builders from the planner's test module
     from test_icechunk_append import _make_vds, _repo
 

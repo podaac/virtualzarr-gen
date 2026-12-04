@@ -18,13 +18,18 @@ from urllib.parse import urlparse
 import earthaccess
 import icechunk
 import pandas as pd
+import virtualizarr as vz
 import xarray as xr
 from dask.distributed import Client, LocalCluster
+from obspec_utils.registry import ObjectStoreRegistry
 from obstore.auth.earthdata import NasaEarthdataCredentialProvider
 from obstore.store import S3Store
-from obspec_utils.registry import ObjectStoreRegistry
-import virtualizarr as vz
 
+from icechunk_pipeline.source_url_coord import (
+    reconcile_granule_coords,
+    reconcile_source_urls,
+    url_map_from_vds,
+)
 from podaac.collection_config import (
     PREPROCESS_FUNCTIONS,
     credentials_endpoint_for_bucket,
@@ -38,12 +43,6 @@ from podaac.collection_config import (
     s3_to_http_url,
     virtual_open_kwargs,
 )
-from icechunk_pipeline.source_url_coord import (
-    reconcile_granule_coords,
-    reconcile_source_urls,
-    url_map_from_vds,
-)
-
 
 # Search-only overrides for collections that require multiple granule-name
 # queries (SWOT crossing processing-version boundaries). Kept here because this
