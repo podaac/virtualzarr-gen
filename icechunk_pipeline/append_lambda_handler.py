@@ -36,7 +36,6 @@ from icechunk_pipeline.icechunk_append import (
     read_store_coordinate,
 )
 from icechunk_pipeline.source_url_coord import (
-    drop_legacy_source_url,
     reconcile_granule_coords,
     retire_moved_urls,
     select_granule_versions,
@@ -201,9 +200,6 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
     repo = open_repo(store_bucket, store_prefix, vcc_url_prefix, vcc_store)
 
     session = repo.writable_session("main")
-    # Older stores carry a materialized source_url array that would stop tracking
-    # the time axis from here on; the manifest holds the same links.
-    legacy_dropped = drop_legacy_source_url(session)
 
     # Retire stale steps for shifted-time reprocessing before planning, so the
     # plan reflects the removal. No-op on an empty store.
@@ -231,7 +227,7 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
         collection, store_type, plan.mode, plan.n_new, plan.n_region,
     )
 
-    if plan.is_empty and not retired["n_retired"] and not legacy_dropped:
+    if plan.is_empty and not retired["n_retired"]:
         logger.info("[%s][%s] Nothing to write.", collection, store_type)
         return 0
 

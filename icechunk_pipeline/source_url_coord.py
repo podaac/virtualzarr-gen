@@ -3,11 +3,9 @@
 Step -> source URL bookkeeping for Icechunk v2 virtual Zarr stores.
 
 A granule is identified in these per-granule stores by its concat-dim (``time``)
-value, and the Icechunk manifest already links each chunk to the source file it
-came from. This module reads that link straight from the manifest
-(``IcechunkStore.array_chunk_iterator``) instead of keeping a second,
-materialized ``source_url`` array in sync with it, so there is a single source
-of truth and nothing to reconcile after a write.
+value, and the Icechunk manifest links each chunk to the source file it came
+from. This module reads that link straight from the manifest
+(``IcechunkStore.array_chunk_iterator``); nothing is stored separately.
 
 * :func:`url_map_from_vds`      incoming side: ``{time: url}`` from a VDS in hand
 * :func:`read_source_url_map`   stored side: ``{time: url}`` from the manifest
@@ -25,7 +23,6 @@ from icechunk_pipeline.icechunk_append import delete_coordinates
 
 logger = logging.getLogger(__name__)
 
-LEGACY_SOURCE_URL_VAR = "source_url"  # materialized array older stores carry
 _VIRTUAL = 2  # icechunk.ChunkType.virtual
 
 
@@ -63,7 +60,7 @@ def url_map_from_vds(vds, concat_dim="time"):
                 f"granule. Keep one per value (collection granule_identity)."
             )
     elif concat_dim in vds.dims:
-        coord = None  # index dimension with no materialized values
+        coord = None  # index dimension with no stored values
     else:
         raise ValueError(f"VDS has no '{concat_dim}' dimension")
 
@@ -85,7 +82,7 @@ def url_map_from_vds(vds, concat_dim="time"):
         if chunk_len not in (None, 1):
             raise ValueError(
                 f"'{name}' has chunk size {chunk_len} along '{concat_dim}'; a "
-                f"per-step source_url is ambiguous."
+                f"per-step source URL is ambiguous."
             )
         expected = int(coord.size) if coord is not None else var.sizes[concat_dim]
         for chunk_key, entry in manifest.dict().items():
@@ -95,7 +92,7 @@ def url_map_from_vds(vds, concat_dim="time"):
             if prev != entry["path"]:
                 raise ValueError(
                     f"{concat_dim}={value!r} references both {prev} and "
-                    f"{entry['path']} (via '{name}'); per-step source_url is ambiguous."
+                    f"{entry['path']} (via '{name}'); per-step source URL is ambiguous."
                 )
 
     if expected is None:
@@ -192,7 +189,7 @@ def _write_aligned_array(root, name, values, concat_dim, dtype, attributes=None)
 
 
 def reconcile_granule_coords(session, spec, concat_dim="time"):
-    """Rebuild per-step coordinates that are derived from each step's source_url.
+    """Rebuild per-step coordinates that are derived from each step's source URL.
 
     ``spec`` comes from ``collection_config.GRANULE_COORD_SPECS``:
     ``{"fn": url -> {name: value}, "vars": {name: (dtype, attrs)}}``. Call after
@@ -229,8 +226,8 @@ def reconcile_granule_coords(session, spec, concat_dim="time"):
 def stored_source_urls(storage, concat_dim="time"):
     """All source URLs in the store on ``main`` (``[]`` if it has none yet).
 
-    Opens the repo without any virtual-chunk config: only the materialized
-    ``source_url`` array is read, never the referenced granule data.
+    Opens the repo without any virtual-chunk config: only manifest references
+    are read, never the referenced granule data.
     """
     import icechunk  # local: the rest of this module only needs zarr
 
@@ -273,8 +270,8 @@ def retire_moved_urls(session, new_map, concat_dim="time", identity_fn=None):
     Handles the one reprocess case the planner cannot: a granule keeping its
     **name/URL** but changing its ``time`` value. The planner matches on time, so
     it would add the new time and leave the old step as an untraceable orphan
-    (same URL referenced twice). This closes that gap by using ``source_url`` as
-    the stable identity (read from the manifest):
+    (same URL referenced twice). This closes that gap by using the manifest
+    URL as the stable identity:
 
       for each incoming URL, if the store already holds that URL at a time *not*
       in ``new_map`` for that URL, delete those old time(s) first -- turning the
@@ -320,19 +317,3 @@ def retire_moved_urls(session, new_map, concat_dim="time", identity_fn=None):
                 len(stale), stale)
     delete_coordinates(session, stale, dimension=concat_dim)
     return {"retired": stale, "n_retired": len(stale)}
-
-
-def drop_legacy_source_url(session):
-    """Delete the old materialized ``source_url`` array, if the store has one.
-
-    Earlier versions kept a ``source_url`` array in step with the data. It is
-    redundant now, and left in place it would stop tracking the time axis on the
-    next append and make the store fail to open. Returns True if it was removed.
-    """
-    root = zarr.open_group(session.store, mode="a")
-    if LEGACY_SOURCE_URL_VAR not in [name for name, _ in root.arrays()]:
-        return False
-    del root[LEGACY_SOURCE_URL_VAR]
-    logger.info("dropped legacy '%s' array (URLs now read from the manifest)",
-                LEGACY_SOURCE_URL_VAR)
-    return True

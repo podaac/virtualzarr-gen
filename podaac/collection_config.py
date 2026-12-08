@@ -25,7 +25,7 @@ defaults via get_collection_config):
                                 virtualizarr's default: the dimension coordinates)
     drop_variables : [str] | None       variables the HDF parser skips
     granule_coords : str | None key into GRANULE_COORD_SPECS: extra per-step
-                                coordinates derived from each step's source_url
+                                coordinates derived from each step's source URL
     granule_identity : str | None  key into GRANULE_IDENTITY_SPECS: which files
                                 are versions of one granule (keep the newest)
     sort       : bool           sortby(concat_dim) after combine/append

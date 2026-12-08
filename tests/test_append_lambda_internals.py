@@ -153,12 +153,11 @@ def store_env(monkeypatch):
     log = []
     repo = FakeRepo(log)
     state = SimpleNamespace(log=log, repo=repo, existing=np.array([1.0, 2.0]),
-                            retired={"n_retired": 0, "retired": []}, legacy=False)
+                            retired={"n_retired": 0, "retired": []})
     monkeypatch.setattr(h, "open_repo", lambda *a, **k: log.append(("open", a[1])) or repo)
     monkeypatch.setattr(h, "read_store_coordinate", lambda store, dim: state.existing)
     monkeypatch.setattr(h, "retire_moved_urls", lambda session, url_map, **k: log.append("retire") or state.retired)
     monkeypatch.setattr(h, "apply_write_plan", lambda session, vds, plan: log.append(("apply", plan.mode)))
-    monkeypatch.setattr(h, "drop_legacy_source_url", lambda session: log.append("drop-legacy") or state.legacy)
     monkeypatch.setattr(h, "reconcile_granule_coords", lambda *a, **k: log.append("coords"))
     monkeypatch.setattr(h.xr, "open_zarr", lambda *a, **k: SimpleNamespace(sizes={"time": 3}, close=lambda: None))
     return state
@@ -171,7 +170,7 @@ def append(vds, **kwargs):
 def test_a_new_granule_is_applied_reconciled_and_committed_once(store_env):
     assert append(times(3), url_map={3: "u3"}) == 1
     assert store_env.log == [
-        ("open", "prefix/"), "drop-legacy", "retire", ("apply", "append"),
+        ("open", "prefix/"), "retire", ("apply", "append"),
         ("commit", store_env.log[-1][1])]
     assert "append 1 new, 0 in-place" in store_env.log[-1][1]
 
@@ -198,12 +197,6 @@ def test_a_retired_step_still_commits_even_when_there_is_nothing_new(store_env):
 def test_retirement_is_skipped_without_a_url_map(store_env):
     append(times(3))
     assert "retire" not in store_env.log
-
-
-def test_a_legacy_source_url_array_is_dropped_and_committed_even_if_nothing_else_changes(store_env):
-    store_env.legacy = True
-    assert append(times()) == 0
-    assert store_env.log[-1][0] == "commit"
 
 
 def test_granule_coordinates_are_written_only_when_a_spec_is_given(store_env):

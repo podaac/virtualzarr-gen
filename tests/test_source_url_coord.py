@@ -110,20 +110,6 @@ def test_source_urls_for_values_answers_unknown_values_with_none():
 
 
 # --------------------------------------------------------------------------- #
-# drop_legacy_source_url
-# --------------------------------------------------------------------------- #
-
-def test_a_legacy_source_url_array_is_removed():
-    session = make_session({1: "s3://b/a.nc"})
-    root = zarr.open_group(session.store, mode="a")
-    root.create_array("source_url", shape=(1,), chunks=(1,), dtype=np.dtypes.StringDType(),
-                      dimension_names=("time",))
-    assert suc.drop_legacy_source_url(session) is True
-    assert "source_url" not in zarr.open_group(session.store, mode="r")
-    assert suc.drop_legacy_source_url(session) is False
-
-
-# --------------------------------------------------------------------------- #
 # reconcile_granule_coords
 # --------------------------------------------------------------------------- #
 

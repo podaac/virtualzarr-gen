@@ -53,7 +53,7 @@ def _preprocess_swot_l2_granule(ds):
     return ds
 
 
-# Per-step coordinates derived from source_url. Each spec has a
+# Per-step coordinates derived from each step's source URL. Each spec has a
 # `fn(url) -> {name: value}` and `vars: {name: (dtype, attrs)}`.
 # source_url_coord.reconcile_granule_coords writes these as chunk-size-1 arrays
 # along the concat dim, so append inserts and deletes can shift them.

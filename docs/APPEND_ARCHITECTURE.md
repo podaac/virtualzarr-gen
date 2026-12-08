@@ -77,7 +77,7 @@ handler(event, context)
           ├─ [versioned collections] select_granule_versions
           │     keep newest version per granule in the batch; drop any older than the stored version
           ├─ build_vds                         vz.open_virtual_mfdataset(decode_times=False), EDL credentials
-          ├─ url_map_from_granules             {encoded concat value → source URL}, one granule at a time
+          ├─ url_map_from_vds                  {encoded concat value → source URL}, from the VDS manifest
           │
           ├─ _append_to_store  (S3 store,    s3:// URLs)
           └─ _append_to_store  (HTTPS store, URLs rewritten with s3_to_http_url)
@@ -150,10 +150,6 @@ is nothing to keep in sync, and it is correct for append, insert and delete
 alike. Incoming granules get the same map from the VDS manifest
 (`url_map_from_vds`). This needs one chunk per step, so a collection that packs
 several steps into one chunk cannot use retirement or `granule_coords`.
-
-Stores written by earlier versions carry a materialized `source_url` array. The
-first append drops it (`drop_legacy_source_url`), since it would stop tracking
-the axis; no backfill is needed.
 
 | Situation | Behavior |
 |---|---|
