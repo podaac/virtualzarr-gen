@@ -6,3 +6,5 @@ output_bucket = ["podaac-sit-services-cloud-optimizer", "simon-vds-staging"]
 image_name = "ghcr.io/podaac/virtualzarr-gen:sit"
 ssm_cnm_publisher_principals_name = "/service/virtualzarr-gen/cnm-publisher-principals"
 ssm_external_cnm_topic_arn_name = "/service/virtualzarr-gen/external-cnm-topic-arn"
+# Append writes the icechunk stores into the services cloud-optimizer bucket (must also be in output_bucket for IAM).
+store_bucket = "podaac-sit-services-cloud-optimizer"

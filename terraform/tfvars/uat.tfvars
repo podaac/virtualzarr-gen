@@ -10,3 +10,5 @@ ssm_cnm_publisher_principals_name = "/service/virtualzarr-gen/cnm-publisher-prin
 # this account to subscribe (statement AllowCrossAccountSubscribe; added by hand in OPS,
 # later by `terraform apply` in OPS) and the SSM parameter below to exist in this account.
 ssm_external_cnm_topic_arn_name = "/service/virtualzarr-gen/external-cnm-topic-arn"
+# Append writes the icechunk stores into the Cumulus public bucket (must also be in output_bucket for IAM).
+store_bucket = "podaac-uat-cumulus-public"

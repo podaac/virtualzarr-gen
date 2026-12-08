@@ -9,3 +9,5 @@ ssm_cnm_publisher_principals_name = "/service/virtualzarr-gen/cnm-publisher-prin
 # The SSM parameter must exist in the OPS account before the next /deploy ops
 # (see variables.tf for the command), otherwise the plan fails on a missing parameter.
 ssm_cnm_subscriber_principals_name = "/service/virtualzarr-gen/cnm-subscriber-principals"
+# Append writes the icechunk stores into the Cumulus public bucket (must also be in output_bucket for IAM).
+store_bucket = "podaac-ops-cumulus-public"
