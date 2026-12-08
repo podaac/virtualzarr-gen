@@ -113,7 +113,7 @@ async def _manifest_rows(store, array_path):
     rows = []
     async for coords, kinds, paths, _offsets, _lengths, _inlined in store.array_chunk_iterator(
             array_path, 10_000):
-        for coord, kind, path in zip(coords.tolist(), kinds.tolist(), paths):
+        for coord, kind, path in zip(coords.tolist(), kinds.tolist(), paths, strict=True):
             if kind == _VIRTUAL:
                 rows.append((coord, path))
     return rows
