@@ -3,8 +3,9 @@
 These use zarr's in-memory store, so no Icechunk repository or AWS is needed.
 """
 
-from types import SimpleNamespace
+import tempfile
 
+import icechunk
 import numpy as np
 import pytest
 import xarray as xr
@@ -14,102 +15,112 @@ from icechunk_pipeline import source_url_coord as suc
 from podaac import collection_config as cc
 
 
-def make_session(axis, dim="time"):
-    """A fake session whose store holds a coordinate array with the given values."""
-    store = zarr.storage.MemoryStore()
-    root = zarr.open_group(store, mode="w")
-    arr = root.create_array(dim, shape=(len(axis),), chunks=(1,), dtype="float64", dimension_names=(dim,))
-    arr[:] = np.asarray(axis, dtype="float64")
-    return SimpleNamespace(store=store)
+def make_session(mapping, dim="time", var="v"):
+    """A writable Icechunk session over a local repo.
 
-
-def read_urls(session):
-    root = zarr.open_group(session.store, mode="r")
-    return [str(u) for u in np.asarray(root[suc.SOURCE_URL_VAR][:])]
+    ``mapping`` is ``{coordinate value: url}``; the coordinate holds the sorted
+    values and data variable ``var`` gets one virtual chunk per step pointing at
+    its url. Values with a ``None`` url get a coordinate entry but no chunk.
+    """
+    if not isinstance(mapping, dict):  # a bare axis: coordinate only, no chunks
+        mapping = {v: None for v in mapping}
+    root_dir = tempfile.mkdtemp()
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer("s3://b/", icechunk.s3_store(region="us-west-2", anonymous=True)))
+    repo = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(root_dir), config=config,
+        authorize_virtual_chunk_access=icechunk.containers_credentials({"s3://b/": icechunk.s3_anonymous_credentials()}))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w")
+    values = sorted(mapping)
+    coord = root.create_array(dim, shape=(len(values),), chunks=(1,), dtype="float64", dimension_names=(dim,))
+    coord[:] = np.asarray(values, dtype="float64")
+    root.create_array(var, shape=(len(values), 2), chunks=(1, 2), dtype="float32", dimension_names=(dim, "x"))
+    for i, value in enumerate(values):
+        if mapping[value] is not None:
+            session.store.set_virtual_ref(f"{var}/c/{i}/0", mapping[value], offset=0, length=8)
+    return session
 
 
 # --------------------------------------------------------------------------- #
-# read_source_url_map / reconcile_source_urls
+# read_source_url_map: the store's manifest is the source of truth
 # --------------------------------------------------------------------------- #
 
-def test_reading_a_store_with_no_source_urls_gives_an_empty_map():
+def test_the_map_is_read_from_the_manifest_in_axis_order():
+    session = make_session({30: "s3://b/g30.nc", 10: "s3://b/g10.nc", 20: "s3://b/g20.nc"})
+    assert suc.read_source_url_map(session.store) == {
+        10.0: "s3://b/g10.nc", 20.0: "s3://b/g20.nc", 30.0: "s3://b/g30.nc"}
+
+
+def test_a_store_without_chunks_gives_an_empty_map():
     assert suc.read_source_url_map(make_session([1, 2]).store) == {}
 
 
-def test_reading_something_that_is_not_a_store_gives_an_empty_map():
+def test_something_that_is_not_a_store_gives_an_empty_map():
     assert suc.read_source_url_map(object()) == {}
 
 
-def test_reconcile_creates_source_url_in_the_order_of_the_axis():
-    session = make_session([10, 20, 30])
-    result = suc.reconcile_source_urls(session, {30: "u30", 10: "u10", 20: "u20"})
-    assert read_urls(session) == ["u10", "u20", "u30"]
-    assert result["n_steps"] == 3 and result["n_missing"] == 0 and result["n_written"] == 3
-    assert suc.read_source_url_map(session.store) == {10.0: "u10", 20.0: "u20", 30.0: "u30"}
-
-
-def test_reconcile_marks_unknown_steps_as_blank():
-    session = make_session([1, 2, 3])
-    result = suc.reconcile_source_urls(session, {2: "u2"})
-    assert read_urls(session) == ["", "u2", ""]
-    assert result["n_missing"] == 2
-
-
-def test_reconcile_lets_new_urls_overwrite_old_ones():
-    session = make_session([1, 2])
-    suc.reconcile_source_urls(session, {1: "old1", 2: "old2"})
-    suc.reconcile_source_urls(session, {2: "new2"})
-    assert read_urls(session) == ["old1", "new2"]
-
-
-def test_reconcile_only_writes_the_chunks_that_changed():
-    """Rewriting every chunk each commit would make storage grow with history."""
-    session = make_session([1, 2, 3])
-    assert suc.reconcile_source_urls(session, {1: "a", 2: "b", 3: "c"})["n_written"] == 3
-    assert suc.reconcile_source_urls(session, {1: "a", 2: "b", 3: "c"})["n_written"] == 0
-    assert suc.reconcile_source_urls(session, {2: "b2"})["n_written"] == 1
-
-
-def test_reconcile_follows_a_growing_axis():
-    session = make_session([1, 2])
-    suc.reconcile_source_urls(session, {1: "a", 2: "b"})
+def test_the_map_sees_writes_made_earlier_in_the_same_uncommitted_session():
+    session = make_session({1: "s3://b/a.nc"})
     root = zarr.open_group(session.store, mode="a")
-    root["time"].resize((3,))
-    root["time"][2] = 3.0
-    result = suc.reconcile_source_urls(session, {3: "c"})
-    assert read_urls(session) == ["a", "b", "c"]
-    assert result["n_written"] == 1  # only the new tail
+    root["time"].resize((2,))
+    root["time"][1] = 2.0
+    root["v"].resize((2, 2))
+    session.store.set_virtual_ref("v/c/1/0", "s3://b/b.nc", offset=0, length=8)
+    assert suc.read_source_url_map(session.store) == {1.0: "s3://b/a.nc", 2.0: "s3://b/b.nc"}
 
 
-def test_reconcile_requires_the_coordinate_to_exist():
-    store = zarr.storage.MemoryStore()
-    zarr.open_group(store, mode="w")
-    with pytest.raises(ValueError, match="no materialized 'time' coordinate"):
-        suc.reconcile_source_urls(SimpleNamespace(store=store), {1: "a"})
+def test_a_step_missing_from_one_array_is_covered_by_another():
+    session = make_session({1: "s3://b/a.nc", 2: None}, var="v")
+    root = zarr.open_group(session.store, mode="a")
+    root.create_array("w", shape=(2, 2), chunks=(1, 2), dtype="float32", dimension_names=("time", "x"))
+    session.store.set_virtual_ref("w/c/1/0", "s3://b/b.nc", offset=0, length=8)
+    assert suc.read_source_url_map(session.store) == {1.0: "s3://b/a.nc", 2.0: "s3://b/b.nc"}
+
+
+def test_arrays_that_disagree_about_a_steps_url_are_reported():
+    session = make_session({1: "s3://b/a.nc"})
+    root = zarr.open_group(session.store, mode="a")
+    root.create_array("w", shape=(1, 2), chunks=(1, 2), dtype="float32", dimension_names=("time", "x"))
+    session.store.set_virtual_ref("w/c/0/0", "s3://b/other.nc", offset=0, length=8)
+    with pytest.raises(ValueError, match="ambiguous"):
+        suc.read_source_url_map(session.store)
+
+
+def test_native_arrays_such_as_derived_coordinates_are_not_mistaken_for_urls():
+    session = make_session({1: "s3://b/a.nc"})
+    root = zarr.open_group(session.store, mode="a")
+    arr = root.create_array("cycle", shape=(1,), chunks=(1,), dtype="int32", dimension_names=("time",))
+    arr[:] = [7]
+    assert suc.read_source_url_map(session.store) == {1.0: "s3://b/a.nc"}
+
+
+def test_arrays_with_several_steps_per_chunk_are_skipped():
+    session = make_session({1: "s3://b/a.nc", 2: "s3://b/b.nc"})
+    root = zarr.open_group(session.store, mode="a")
+    root.create_array("coarse", shape=(2, 2), chunks=(2, 2), dtype="float32", dimension_names=("time", "x"))
+    session.store.set_virtual_ref("coarse/c/0/0", "s3://b/both.nc", offset=0, length=8)
+    assert suc.read_source_url_map(session.store) == {1.0: "s3://b/a.nc", 2.0: "s3://b/b.nc"}
+
+
+def test_source_urls_for_values_answers_unknown_values_with_none():
+    session = make_session({1: "s3://b/a.nc"})
+    assert suc.source_urls_for_values(session.store, [1, 99]) == {1.0: "s3://b/a.nc", 99.0: None}
 
 
 # --------------------------------------------------------------------------- #
-# _write_aligned_array
+# drop_legacy_source_url
 # --------------------------------------------------------------------------- #
 
-def test_write_aligned_array_creates_chunk_size_one_arrays():
-    store = zarr.storage.MemoryStore()
-    root = zarr.open_group(store, mode="w")
-    written = suc._write_aligned_array(root, "cycle", [1, 2, 3], "granule", np.int32,
-                                       attributes={"long_name": "cycle number"})
-    arr = root["cycle"]
-    assert written == 3
-    assert arr.chunks == (1,)
-    assert arr.metadata.dimension_names == ("granule",)
-    assert arr.attrs["long_name"] == "cycle number"
-    assert arr[:].tolist() == [1, 2, 3]
-
-
-def test_write_aligned_array_shrinks_when_steps_are_removed():
-    root = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
-    suc._write_aligned_array(root, "cycle", [1, 2, 3], "granule", np.int32)
-    suc._write_aligned_array(root, "cycle", [1, 3], "granule", np.int32)
-    assert root["cycle"][:].tolist() == [1, 3]
+def test_a_legacy_source_url_array_is_removed():
+    session = make_session({1: "s3://b/a.nc"})
+    root = zarr.open_group(session.store, mode="a")
+    root.create_array("source_url", shape=(1,), chunks=(1,), dtype=np.dtypes.StringDType(),
+                      dimension_names=("time",))
+    assert suc.drop_legacy_source_url(session) is True
+    assert "source_url" not in zarr.open_group(session.store, mode="r")
+    assert suc.drop_legacy_source_url(session) is False
 
 
 # --------------------------------------------------------------------------- #
@@ -123,8 +134,7 @@ SPEC = {
 
 
 def test_granule_coords_are_derived_from_the_stored_urls():
-    session = make_session([10, 20], dim="granule")
-    suc.reconcile_source_urls(session, {10: "s3://b/g_7_a.nc", 20: "s3://b/g_8_b.nc"}, concat_dim="granule")
+    session = make_session({10: "s3://b/g_7_a.nc", 20: "s3://b/g_8_b.nc"}, dim="granule")
     summary = suc.reconcile_granule_coords(session, SPEC, concat_dim="granule")
     root = zarr.open_group(session.store, mode="r")
     assert root["cycle"][:].tolist() == [7, 8]
@@ -134,9 +144,8 @@ def test_granule_coords_are_derived_from_the_stored_urls():
 
 def test_granule_coords_refuse_to_write_when_a_step_has_no_url():
     """A partial array would be silently misaligned, so fail before writing anything."""
-    session = make_session([10, 20], dim="granule")
-    suc.reconcile_source_urls(session, {10: "s3://b/g_7_a.nc"}, concat_dim="granule")
-    with pytest.raises(ValueError, match="have no source_url"):
+    session = make_session({10: "s3://b/g_7_a.nc", 20: None}, dim="granule")
+    with pytest.raises(ValueError, match="have no source URL"):
         suc.reconcile_granule_coords(session, SPEC, concat_dim="granule")
     assert "cycle" not in zarr.open_group(session.store, mode="r")
 
@@ -144,8 +153,7 @@ def test_granule_coords_refuse_to_write_when_a_step_has_no_url():
 def test_granule_coords_for_swot_urls():
     name = "SWOT_L2_LR_SSH_Expert_033_507_20250605T232831_20250606T002000_PID0_03.nc"
     info = cc.parse_swot_l2_filename(name)
-    session = make_session([info["start_seconds"]], dim="granule")
-    suc.reconcile_source_urls(session, {info["start_seconds"]: "s3://b/" + name}, concat_dim="granule")
+    session = make_session({info["start_seconds"]: "s3://b/" + name}, dim="granule")
     suc.reconcile_granule_coords(session, cc.GRANULE_COORD_SPECS["swot-l2"], concat_dim="granule")
     root = zarr.open_group(session.store, mode="r")
     assert root["cycle"][:].tolist() == [33] and root["ppass"][:].tolist() == [507]
@@ -166,49 +174,46 @@ def deleted(monkeypatch):
 
 
 def session_with_urls(mapping, dim="time"):
-    session = make_session(sorted(mapping), dim=dim)
-    suc.reconcile_source_urls(session, mapping, concat_dim=dim)
-    return session
+    return make_session(mapping, dim=dim)
 
 
 def test_no_stored_urls_means_nothing_to_retire(deleted):
     session = make_session([1, 2])
-    assert suc.retire_moved_urls(session, {1: "u"}) == {"retired": [], "n_retired": 0}
+    assert suc.retire_moved_urls(session, {1: "s3://b/u"}) == {"retired": [], "n_retired": 0}
     assert deleted == []
 
 
 def test_same_url_at_a_new_time_retires_the_old_step(deleted):
-    session = session_with_urls({1: "uA", 2: "uB"})
-    result = suc.retire_moved_urls(session, {5: "uA"})
+    session = session_with_urls({1: "s3://b/uA", 2: "s3://b/uB"})
+    result = suc.retire_moved_urls(session, {5: "s3://b/uA"})
     assert result["n_retired"] == 1 and result["retired"] == [1.0]
     assert deleted == [([1.0], "time")]
 
 
 def test_same_url_at_the_same_time_is_a_plain_overwrite(deleted):
-    session = session_with_urls({1: "uA", 2: "uB"})
-    assert suc.retire_moved_urls(session, {1: "uA"})["n_retired"] == 0
+    session = session_with_urls({1: "s3://b/uA", 2: "s3://b/uB"})
+    assert suc.retire_moved_urls(session, {1: "s3://b/uA"})["n_retired"] == 0
     assert deleted == []
 
 
 def test_an_unrelated_url_retires_nothing(deleted):
-    session = session_with_urls({1: "uA"})
-    assert suc.retire_moved_urls(session, {9: "uZ"})["n_retired"] == 0
+    session = session_with_urls({1: "s3://b/uA"})
+    assert suc.retire_moved_urls(session, {9: "s3://b/uZ"})["n_retired"] == 0
     assert deleted == []
 
 
 def test_identity_function_retires_a_new_version_with_a_new_filename(deleted):
     """Granule identity (not exact URL) decides what counts as the same granule."""
-    session = session_with_urls({1: "pass7_v1", 2: "pass8_v1"})
-    identity = lambda url: url.split("_")[0]  # noqa: E731
-    result = suc.retire_moved_urls(session, {9: "pass7_v2"}, identity_fn=identity)
+    session = session_with_urls({1: "s3://b/pass7_v1", 2: "s3://b/pass8_v1"})
+    identity = lambda url: url.rsplit("/", 1)[-1].split("_")[0]  # noqa: E731
+    result = suc.retire_moved_urls(session, {9: "s3://b/pass7_v2"}, identity_fn=identity)
     assert result["retired"] == [1.0]
     assert deleted == [([1.0], "time")]
 
 
 def test_blank_stored_urls_are_never_matched(deleted):
     """Two unknown (blank) URLs must not be mistaken for the same granule."""
-    session = make_session([1, 2])
-    suc.reconcile_source_urls(session, {2: "uB"})        # step 1 stays blank
+    session = make_session({1: None, 2: "s3://b/B.nc"})   # step 1 has no chunk
     result = suc.retire_moved_urls(session, {7: ""})     # an incoming blank at another time
     assert result["n_retired"] == 0
     assert deleted == []

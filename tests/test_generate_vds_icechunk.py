@@ -141,25 +141,23 @@ def make_vds(events):
 @pytest.fixture()
 def reconciles(monkeypatch):
     events = []
-    monkeypatch.setattr(gen, "reconcile_source_urls",
-                        lambda session, url_map, concat_dim: events.append(("urls", dict(url_map), concat_dim)))
     monkeypatch.setattr(gen, "reconcile_granule_coords",
                         lambda session, spec, concat_dim: events.append(("coords", spec, concat_dim)))
     return events
 
 
-def test_a_fresh_snapshot_clears_writes_reconciles_then_commits_once(reconciles):
+def test_a_fresh_snapshot_clears_writes_derives_coords_then_commits_once(reconciles):
     repo = FakeRepo(reconciles)
-    result = gen._write_fresh_snapshot(repo, make_vds(reconciles), {1: "u1"}, "time", "msg",
+    result = gen._write_fresh_snapshot(repo, make_vds(reconciles), "time", "msg",
                                        granule_coord_spec={"spec": True})
     assert result == "snapshot-id"
     assert reconciles == [
-        "clear", "write", ("urls", {1: "u1"}, "time"), ("coords", {"spec": True}, "time"), ("commit", "msg")]
+        "clear", "write", ("coords", {"spec": True}, "time"), ("commit", "msg")]
 
 
 def test_a_fresh_snapshot_skips_the_optional_steps_when_not_needed(reconciles):
     repo = FakeRepo(reconciles)
-    gen._write_fresh_snapshot(repo, make_vds(reconciles), None, "time", "msg")
+    gen._write_fresh_snapshot(repo, make_vds(reconciles), "time", "msg")
     assert reconciles == ["clear", "write", ("commit", "msg")]
 
 

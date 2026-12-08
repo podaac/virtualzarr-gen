@@ -114,7 +114,7 @@ Each Lambda invocation:
       end), **insert** (before the end or into a gap, sorted, metadata only), or
       **in-place** overwrite (already present). The store never holds duplicate
       coordinates and stays sorted.
-   3. Updates the `source_url` coordinate (and derived per-step coordinates such
+   3. Updates the derived per-step coordinates (such
       as SWOT `orbit`/`cycle`/`ppass`/`filename`)
    4. Commits with a message like `append 3 new, 0 in-place granule(s) at <ts>`
       and logs the verified shape. If there is nothing to write, no commit is made.
@@ -161,7 +161,7 @@ set directly on the Lambda.
 | `terraform/cnm_transform_lambda.tf` | Terraform: owned SNS topic, inbox queue + DLQ, transform Lambda, IAM. |
 | `icechunk_pipeline/append_lambda_handler.py` | Append Lambda: SQS event handling, per-collection orchestration, failure handling. |
 | `icechunk_pipeline/icechunk_append.py` | Write planner: append / insert / in-place writes and coordinate deletion. |
-| `icechunk_pipeline/source_url_coord.py` | `source_url` coordinate, moved-granule retirement, derived per-step coordinates. |
+| `icechunk_pipeline/source_url_coord.py` | Time-to-URL map read from the Icechunk manifest, moved-granule retirement, derived per-step coordinates. |
 | `podaac/collection_config.py` | Per-collection settings, store paths, granule identity and coordinate specs. |
 | `terraform/append_lambda.tf` | Terraform: SQS FIFO queue, DLQ, container Lambda, IAM, event source mapping. |
 | `tests/` | Offline unit tests (`pytest`). |

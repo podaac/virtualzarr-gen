@@ -153,12 +153,12 @@ def store_env(monkeypatch):
     log = []
     repo = FakeRepo(log)
     state = SimpleNamespace(log=log, repo=repo, existing=np.array([1.0, 2.0]),
-                            retired={"n_retired": 0, "retired": []})
+                            retired={"n_retired": 0, "retired": []}, legacy=False)
     monkeypatch.setattr(h, "open_repo", lambda *a, **k: log.append(("open", a[1])) or repo)
     monkeypatch.setattr(h, "read_store_coordinate", lambda store, dim: state.existing)
     monkeypatch.setattr(h, "retire_moved_urls", lambda session, url_map, **k: log.append("retire") or state.retired)
     monkeypatch.setattr(h, "apply_write_plan", lambda session, vds, plan: log.append(("apply", plan.mode)))
-    monkeypatch.setattr(h, "reconcile_source_urls", lambda *a, **k: log.append("urls"))
+    monkeypatch.setattr(h, "drop_legacy_source_url", lambda session: log.append("drop-legacy") or state.legacy)
     monkeypatch.setattr(h, "reconcile_granule_coords", lambda *a, **k: log.append("coords"))
     monkeypatch.setattr(h.xr, "open_zarr", lambda *a, **k: SimpleNamespace(sizes={"time": 3}, close=lambda: None))
     return state
@@ -171,7 +171,7 @@ def append(vds, **kwargs):
 def test_a_new_granule_is_applied_reconciled_and_committed_once(store_env):
     assert append(times(3), url_map={3: "u3"}) == 1
     assert store_env.log == [
-        ("open", "prefix/"), "retire", ("apply", "append"), "urls",
+        ("open", "prefix/"), "drop-legacy", "retire", ("apply", "append"),
         ("commit", store_env.log[-1][1])]
     assert "append 1 new, 0 in-place" in store_env.log[-1][1]
 
@@ -195,9 +195,15 @@ def test_a_retired_step_still_commits_even_when_there_is_nothing_new(store_env):
     assert not any(isinstance(e, tuple) and e[0] == "apply" for e in store_env.log)
 
 
-def test_url_bookkeeping_is_skipped_without_a_url_map(store_env):
+def test_retirement_is_skipped_without_a_url_map(store_env):
     append(times(3))
-    assert "retire" not in store_env.log and "urls" not in store_env.log
+    assert "retire" not in store_env.log
+
+
+def test_a_legacy_source_url_array_is_dropped_and_committed_even_if_nothing_else_changes(store_env):
+    store_env.legacy = True
+    assert append(times()) == 0
+    assert store_env.log[-1][0] == "commit"
 
 
 def test_granule_coordinates_are_written_only_when_a_spec_is_given(store_env):
@@ -221,9 +227,9 @@ def test_duplicate_incoming_coordinates_raise_before_anything_is_written(store_e
 @pytest.fixture()
 def collection_env(monkeypatch):
     calls = []
-    vds = SimpleNamespace(sizes={"time": 1}, vz=SimpleNamespace(rename_paths=lambda fn: ("renamed", fn)))
+    vds = SimpleNamespace(sizes={"time": 1}, vz=SimpleNamespace(rename_paths=lambda fn: SimpleNamespace(sizes={"time": 1})))
     monkeypatch.setattr(h, "build_vds", lambda urls, auth, **kw: calls.append(("build", list(urls), kw)) or (vds, "src-bucket"))
-    monkeypatch.setattr(h, "url_map_from_granules", lambda urls, auth, **kw: {1: "s3://src-bucket/dir/a.nc"})
+    monkeypatch.setattr(h, "url_map_from_vds", lambda v, concat_dim: {1: "s3://src-bucket/dir/a.nc"} if v is vds else {1: f"https://{h.DEFAULT_HTTPS_HOST}/src-bucket/dir/a.nc"})
     monkeypatch.setattr(h, "_append_to_store", lambda *a, **kw: calls.append(("store", a, kw)))
     monkeypatch.setattr(h, "stored_source_urls", lambda storage, dim: [])
     return calls

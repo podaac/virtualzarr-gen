@@ -11,7 +11,7 @@ Related code:
 - `terraform/append_lambda.tf`: SQS FIFO, DLQ, append Lambda, ECR image
 - `icechunk_pipeline/append_lambda_handler.py`: the append Lambda (orchestration, failure handling)
 - `icechunk_pipeline/icechunk_append.py`: write planner (append / insert / in-place) and delete
-- `icechunk_pipeline/source_url_coord.py`: `source_url` coordinate, moved-granule retirement, derived per-step coords
+- `icechunk_pipeline/source_url_coord.py`: time → URL map read from the manifest, moved-granule retirement, derived per-step coords
 - `podaac/collection_config.py`: per-collection settings, store paths, granule identity/coord specs
 - `tests/`: offline unit tests (`pytest`)
 
@@ -88,7 +88,6 @@ _append_to_store:
    2. read_store_coordinate  existing concat values (decode_times=False)
    3. build_write_plan       classify incoming values: present / new tail / new in the middle
    4. apply_write_plan       in-place write, append, or insert (see §3)
-   5. reconcile_source_urls  rebuild the source_url coordinate to match the final axis
    6. reconcile_granule_coords   derived per-step coords (SWOT orbit/cycle/ppass/filename)
    7. session.commit("<mode> N new, M in-place[, K moved] granule(s) at <ts>")
    8. open a read-only session and log the verified shape
@@ -142,12 +141,19 @@ handler uses it only through `retire_moved_urls`.
 
 ---
 
-## 4. Granule identity, reprocessing and `source_url`
+## 4. Granule identity, reprocessing and the manifest URL map
 
-Each store carries a materialized `source_url` string coordinate along the
-concat dimension (one step per chunk), giving an exact `time → source URL`
-lookup. It is rebuilt from the final axis after every write, so it is correct
-for append, insert and delete alike.
+The `time → source URL` link is not stored separately. It is read from the
+Icechunk manifest (`IcechunkStore.array_chunk_iterator`): each granule is one
+chunk along the concat dimension, and the chunk reference holds its URL. There
+is nothing to keep in sync, and it is correct for append, insert and delete
+alike. Incoming granules get the same map from the VDS manifest
+(`url_map_from_vds`). This needs one chunk per step, so a collection that packs
+several steps into one chunk cannot use retirement or `granule_coords`.
+
+Stores written by earlier versions carry a materialized `source_url` array. The
+first append drops it (`drop_legacy_source_url`), since it would stop tracking
+the axis; no backfill is needed.
 
 | Situation | Behavior |
 |---|---|
@@ -158,14 +164,11 @@ for append, insert and delete alike.
 | Several versions of one granule in one batch | only the newest is written (`latest_versions`) |
 
 Collections can also declare `granule_coords` (SWOT L2: `orbit`, `cycle`,
-`ppass`, `filename`). These are derived from each step's source URL and written
+`ppass`, `filename`). These are derived from each step's manifest URL and written
 chunk-size-1 along the concat dimension, so inserts and deletes shift them with
 the data. If any step has no known URL, `reconcile_granule_coords` raises
 `ValueError` and the session is not committed, so a coordinate is never left
 misaligned with the axis.
-
-Identity-based retirement only works on stores that already have `source_url`.
-On a store without it, nothing matches and retirement is a no-op.
 
 ---
 
@@ -179,7 +182,7 @@ On a store without it, nothing matches and retirement is a no-op.
 | Two stores, non-atomic | S3 and HTTPS committed separately; idempotent re-run repairs a half-applied pair |
 | Partial failure isolation | grouping by collection, per-message retry, `batchItemFailures` |
 | Poison messages | `ValueError` → DLQ at once; others retried then DLQ; DLQ-not-empty alarm |
-| Reprocessing with shifted time or new version | `source_url` + identity spec (§4) |
+| Reprocessing with shifted time or new version | manifest URL map + identity spec (§4) |
 | Store path | `STORE_BUCKET` env + `store_prefix` message override, else `get_store_prefix_s3/https(collection)` |
 | Store must pre-exist | `open_repo` only opens; creation is the ECS generation path |
 | Credentials | SSM parameter names in env → resolved at runtime into `EARTHDATA_*`, falling back to env set directly |
@@ -212,7 +215,7 @@ virtual_collections/{collection}/{collection}.icechunk_v2.https/
 - **Time-only identity by default.** A collection without `granule_identity` identifies a granule by its concat value alone. A reprocessed granule with the same time but new bytes is overwritten in place; with a different time and a different URL it is treated as a new granule.
 - **Inserts need a chunk-size-1 concat dimension.** Stores written another way cannot take out-of-order granules.
 - **Retries are not instant.** A failed message is retried after 30 s, and a collection's FIFO group is blocked until its failing message is retried or dead-lettered.
-- **Operator tools** (compaction, audit, delete, backfill of `source_url`, redrive) are no longer part of this repo's deployed code; they live in the git-ignored `archive/` folder.
+- **Operator tools** (compaction, audit, delete, redrive) are no longer part of this repo's deployed code; they live in the git-ignored `archive/` folder.
 
 ---
 
@@ -225,7 +228,7 @@ network):
 |---|---|
 | `test_append_planner.py` | write planning, append / insert / in-place, delete |
 | `test_append_lambda_internals.py`, `test_append_handler_fallback.py` | handler grouping, failure classification, per-message retry |
-| `test_source_url_coord.py` | `source_url`, moved-granule retirement, derived coords |
+| `test_source_url_coord.py` | manifest URL map, moved-granule retirement, derived coords |
 | `test_collection_config.py` | collection settings, identity/version specs |
 | `test_swot_l2_local.py` | local end-to-end build of the SWOT L2 recipe from synthetic files |
 | `test_cnm_transform_lambda.py` | CNM-R parsing, filtering, URI conversion |

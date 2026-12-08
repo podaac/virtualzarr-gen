@@ -85,7 +85,7 @@ resource "null_resource" "append_lambda_image" {
     handler_hash    = filesha256("${path.module}/../icechunk_pipeline/append_lambda_handler.py")
     append_hash     = filesha256("${path.module}/../icechunk_pipeline/icechunk_append.py")
     source_url_hash = filesha256("${path.module}/../icechunk_pipeline/source_url_coord.py")
-    config_hash     = filesha256("${path.module}/../podaac/collection_config.py")
+    config_hash     = sha256(join("", [for f in sort(concat(["collection_config.py"], [for c in fileset("${path.module}/../podaac/collections", "*.py") : "collections/${c}"])) : filesha256("${path.module}/../podaac/${f}")]))
     repo_url        = aws_ecr_repository.append_lambda.repository_url
     tag             = var.app_version
   }

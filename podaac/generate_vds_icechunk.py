@@ -27,11 +27,10 @@ from obstore.store import S3Store
 
 from icechunk_pipeline.source_url_coord import (
     reconcile_granule_coords,
-    reconcile_source_urls,
-    url_map_from_vds,
 )
 from podaac.collection_config import (
     PREPROCESS_FUNCTIONS,
+    SPECIAL_COLLECTION_SEARCHES,
     credentials_endpoint_for_bucket,
     get_collection_config,
     get_granule_coord_spec,
@@ -43,49 +42,6 @@ from podaac.collection_config import (
     s3_to_http_url,
     virtual_open_kwargs,
 )
-
-# Search-only overrides for collections that require multiple granule-name
-# queries (SWOT crossing processing-version boundaries). Kept here because this
-# is about *searching* granules, not per-collection data handling (which lives
-# in collection_config.COLLECTION_CONFIG).
-SPECIAL_COLLECTION_SEARCHES = {
-    "SWOT_L2_LR_SSH_Basic_2.0": [
-        {
-            "short_name": "SWOT_L2_LR_SSH_Basic_2.0",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PGC*.nc",
-            "temporal": ("2023-07-26", "2024-01-24"),
-        },
-        {
-            "short_name": "SWOT_L2_LR_SSH_Basic_2.0",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PIC*.nc",
-            "temporal": ("2024-01-25", "2025-05-03"),
-        },
-    ],
-    "SWOT_L2_LR_SSH_Basic_D": [
-        {
-            "short_name": "SWOT_L2_LR_SSH_Basic_D",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PGD*.nc",
-            "temporal": ("2023-07-26", "2025-04-08"),
-        },
-        {
-            "short_name": "SWOT_L2_LR_SSH_Basic_D",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PID*.nc",
-            "temporal": ("2025-05-06", "2027-01-01"),
-        },
-    ],
-    "SWOT_L2_LR_SSH_EXPERT_D": [
-        {
-            "short_name": "SWOT_L2_LR_SSH_EXPERT_D",
-            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PGD*.nc",
-            "temporal": ("2023-07-26", "2025-04-08"),
-        },
-        {
-            "short_name": "SWOT_L2_LR_SSH_EXPERT_D",
-            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PID*.nc",
-            "temporal": ("2025-05-06", "2027-01-01"),
-        },
-    ],
-}
 
 
 def setup_logging(debug=False):
@@ -221,19 +177,17 @@ def _open_or_create_repo(storage, config):
     return repo
 
 
-def _write_fresh_snapshot(repo, vds, url_map, concat_dim, message, granule_coord_spec=None):
+def _write_fresh_snapshot(repo, vds, concat_dim, message, granule_coord_spec=None):
     """Replace the repo contents with vds in a single atomic commit.
 
     The clear only affects this session; readers keep seeing the previous
     snapshot until commit, and a failed run commits nothing.
     ``granule_coord_spec`` (from collection_config) adds per-step coordinates
-    derived from source_url, e.g. SWOT orbit/cycle/ppass/filename.
+    derived from each step's manifest URL, e.g. SWOT orbit/cycle/ppass/filename.
     """
     session = repo.writable_session("main")
     session.store.sync_clear()
     vds.virtualize.to_icechunk(session.store)
-    if url_map:
-        reconcile_source_urls(session, url_map, concat_dim=concat_dim)
     if granule_coord_spec:
         reconcile_granule_coords(session, granule_coord_spec, concat_dim=concat_dim)
     return session.commit(message)
@@ -457,21 +411,6 @@ def main(
         # Create HTTP version
         vds_http = vds_s3.vz.rename_paths(s3_to_http_url)
 
-        # Derive the time -> source URL map from the manifest already in the VDS
-        # (no extra granule reads). Written into each store as a materialized
-        # source_url coordinate so the append pipeline can retire a granule that
-        # is later reprocessed with a shifted time. Best-effort (e.g. multi-step-
-        # per-chunk collections, or a bare --level-2-data index), unless the
-        # collection derives granule coords from source_url, which needs it.
-        url_map_s3 = None
-        try:
-            url_map_s3 = url_map_from_vds(vds_s3, concat_dim=concat_dim)
-            logging.info("Derived source_url map for %d step(s).", len(url_map_s3))
-        except Exception as exc:
-            if granule_coord_spec:
-                raise
-            logging.warning("Skipping source_url (could not derive map): %s", exc)
-
         # Write to S3-native Icechunk stores. Store prefixes come from the shared
         # helpers so the append pipeline opens exactly what generation writes.
         s3_prefix = get_store_prefix_s3(collection)
@@ -479,7 +418,7 @@ def main(
 
         logging.info("Writing S3 Icechunk store: s3://%s/%s", output_bucket, s3_prefix)
         repo_s3 = create_icechunk_repo_s3access(output_bucket, s3_prefix, "s3://" + bucket)
-        _write_fresh_snapshot(repo_s3, vds_s3, url_map_s3, concat_dim, commit_msg,
+        _write_fresh_snapshot(repo_s3, vds_s3, concat_dim, commit_msg,
                               granule_coord_spec)
         logging.info("S3 store committed.")
 
@@ -492,11 +431,7 @@ def main(
             http_prefix,
             f"https://{https_host_for_bucket(bucket)}/{bucket}/",
         )
-        # Same steps, URLs rewritten to match the HTTP store's manifest.
-        url_map_http = (
-            {t: s3_to_http_url(u) for t, u in url_map_s3.items()} if url_map_s3 else None
-        )
-        _write_fresh_snapshot(repo_http, vds_http, url_map_http, concat_dim, commit_msg,
+        _write_fresh_snapshot(repo_http, vds_http, concat_dim, commit_msg,
                               granule_coord_spec)
         logging.info("HTTP store committed.")
 

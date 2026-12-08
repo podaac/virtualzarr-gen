@@ -33,7 +33,6 @@ from icechunk_pipeline.icechunk_append import (
 from icechunk_pipeline.source_url_coord import (
     read_source_url_map,
     reconcile_granule_coords,
-    reconcile_source_urls,
     retire_moved_urls,
     select_granule_versions,
     url_map_from_vds,
@@ -125,7 +124,6 @@ def _write(repo, vds, config, spec):
     session = repo.writable_session("main")
     plan = build_write_plan(vds, read_store_coordinate(session.store, dim), dim)
     apply_write_plan(session, vds, plan)
-    reconcile_source_urls(session, url_map_from_vds(vds, dim), concat_dim=dim)
     reconcile_granule_coords(session, spec, concat_dim=dim)
     session.commit(f"{plan.mode}")
     return plan
@@ -210,7 +208,6 @@ def test_generate_then_append_insert_redeliver(granule_dir, tmp_path):
     # 3. Delete granule b (the retire / delete path): everything shifts together.
     session = repo.writable_session("main")
     delete_coordinates(session, [expected_starts[1]], dimension=dim)
-    reconcile_source_urls(session, {}, concat_dim=dim)
     reconcile_granule_coords(session, spec, concat_dim=dim)
     session.commit("delete b")
     ds = _open(repo, data_dir)
@@ -259,7 +256,6 @@ def _append_like_lambda(repo, registry, urls, config):
     retired = retire_moved_urls(session, url_map, concat_dim=dim, identity_fn=identity["key"])
     plan = build_write_plan(vds, read_store_coordinate(session.store, dim), dim)
     apply_write_plan(session, vds, plan)
-    reconcile_source_urls(session, url_map, concat_dim=dim)
     reconcile_granule_coords(session, get_granule_coord_spec(config), concat_dim=dim)
     session.commit("append")
     return plan, retired

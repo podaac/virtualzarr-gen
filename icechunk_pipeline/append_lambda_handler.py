@@ -36,12 +36,12 @@ from icechunk_pipeline.icechunk_append import (
     read_store_coordinate,
 )
 from icechunk_pipeline.source_url_coord import (
+    drop_legacy_source_url,
     reconcile_granule_coords,
-    reconcile_source_urls,
     retire_moved_urls,
     select_granule_versions,
     stored_source_urls,
-    url_map_from_granules,
+    url_map_from_vds,
 )
 from podaac.collection_config import (
     BUCKET_TO_HOST,
@@ -194,16 +194,19 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
     ``url_map`` maps each incoming concat-dim value to the source URL *as it
     appears in this store's manifest* (s3:// for the S3 store, https:// for the
     HTTPS store). When given, a granule reprocessed with a shifted time (same
-    URL, new time) retires its stale step first, and the time->URL link is
-    recorded in a ``source_url`` coordinate.
+    URL, new time) retires its stale step first. The stored time->URL link is
+    read from the store's manifest.
     """
     logger.info("[%s][%s] Opening store: s3://%s/%s", collection, store_type, store_bucket, store_prefix)
     repo = open_repo(store_bucket, store_prefix, vcc_url_prefix, vcc_store)
 
     session = repo.writable_session("main")
+    # Older stores carry a materialized source_url array that would stop tracking
+    # the time axis from here on; the manifest holds the same links.
+    legacy_dropped = drop_legacy_source_url(session)
 
     # Retire stale steps for shifted-time reprocessing before planning, so the
-    # plan reflects the removal. No-op unless the store already has source_url.
+    # plan reflects the removal. No-op on an empty store.
     retired = {"n_retired": 0, "retired": []}
     if url_map:
         retired = retire_moved_urls(session, url_map, concat_dim=concat_dim,
@@ -228,7 +231,7 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
         collection, store_type, plan.mode, plan.n_new, plan.n_region,
     )
 
-    if plan.is_empty and not retired["n_retired"]:
+    if plan.is_empty and not retired["n_retired"] and not legacy_dropped:
         logger.info("[%s][%s] Nothing to write.", collection, store_type)
         return 0
 
@@ -236,10 +239,9 @@ def _append_to_store(collection, vds, store_bucket, store_prefix, vcc_url_prefix
         apply_write_plan(session, vds, plan)
     n_new = plan.n_new
 
-    if url_map:
-        reconcile_source_urls(session, url_map, concat_dim=concat_dim)
     if granule_coord_spec:
-        # Per-step coords derived from source_url (e.g. SWOT orbit/cycle/ppass).
+        # Per-step coords derived from each step's manifest URL (e.g. SWOT
+        # orbit/cycle/ppass).
         reconcile_granule_coords(session, granule_coord_spec, concat_dim=concat_dim)
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -295,17 +297,9 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
     )
     logger.info("[%s] New VDS shape: %s", collection, dict(vds_s3.sizes))
 
-    # Map each incoming granule URL to its (encoded) concat-dim value, reading
-    # the granule with this handler's own build_vds (SWOT-aware credentials
-    # endpoint, same preprocess). The URL is the stable identity across
-    # reprocessing; the time can change.
-    def _build_vds_fn(urls, a, **kw):
-        return build_vds(urls, a, preprocess_fn=preprocess_fn, open_kwargs=open_kwargs, **kw)
-
-    url_map_s3 = url_map_from_granules(
-        granule_urls, auth, concat_dim=concat_dim,
-        build_vds_fn=_build_vds_fn, data_vars=data_vars, coords=coords,
-    )
+    # {encoded concat value: source URL} straight from the VDS manifest. The URL
+    # is the stable identity across reprocessing; the time can change.
+    url_map_s3 = url_map_from_vds(vds_s3, concat_dim=concat_dim)
 
     # S3 store
     vcc_s3_prefix = f"s3://{source_bucket}/"
@@ -327,7 +321,7 @@ def append_to_collection(collection, granule_urls, store_bucket, auth,
 
     vds_https = vds_s3.vz.rename_paths(s3_to_http_url)
     # Same map, but URLs rewritten to match the HTTPS store's manifest paths.
-    url_map_https = {t: s3_to_http_url(u) for t, u in url_map_s3.items()}
+    url_map_https = url_map_from_vds(vds_https, concat_dim=concat_dim)
     _append_to_store(
         collection, vds_https, store_bucket, https_prefix,
         vcc_url_prefix=vcc_https_prefix,
