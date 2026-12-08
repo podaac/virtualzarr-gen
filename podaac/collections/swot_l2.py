@@ -119,7 +119,6 @@ COLLECTION_CONFIG = {
         # even when its start time shifted.
         "granule_identity": "swot-l2",
         "sort": True,
-        "n_workers": 32,
         "attrs": {
             "history": "Icechunk v2 VDS for SWOT L2 LR SSH Expert D",
         },

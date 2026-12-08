@@ -30,9 +30,6 @@ defaults via get_collection_config):
                                 are versions of one granule (keep the newest)
     sort       : bool           sortby(concat_dim) after combine/append
     attrs      : dict           extra dataset attributes to set at generation
-    n_workers  : int            Dask workers for generation (default 32)
-    memory_limit : str          Dask per-worker memory for generation
-    batch_size : int            granules per mfdataset batch at generation
 """
 
 # ---------------------------------------------------------------------------
@@ -117,9 +114,6 @@ DEFAULT_CONFIG = {
     "granule_identity": None,
     "sort": False,
     "attrs": {},
-    "n_workers": 32,
-    "memory_limit": "4GiB",
-    "batch_size": 500,
 }
 
 def get_collection_config(collection):

@@ -100,7 +100,6 @@ def test_every_collection_entry_is_well_formed(collection):
     assert merged["granule_identity"] is None or merged["granule_identity"] in cc.GRANULE_IDENTITY_SPECS
     assert merged["data_vars"] in ("minimal", "all") or isinstance(merged["data_vars"], list)
     assert merged["coords"] in ("minimal", "all") or isinstance(merged["coords"], list)
-    assert isinstance(merged["n_workers"], int) and merged["n_workers"] > 0
     assert isinstance(merged["attrs"], dict)
 
 

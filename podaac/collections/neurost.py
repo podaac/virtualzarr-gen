@@ -26,7 +26,6 @@ COLLECTION_CONFIG = {
         "coords": "all",
         "preprocess": "time-from-filename",
         "sort": True,
-        "n_workers": 64,
         "attrs": {
             "history": "Icechunk v2 VDS for NEUROST SSH-SST",
         },

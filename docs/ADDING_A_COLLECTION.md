@@ -40,11 +40,10 @@ nothing needs configuring for them.
 ## Case 1: Regular granules (most collections)
 
 Each granule has a real `time` dimension and a consistent layout. The entry only
-needs resources and metadata:
+needs metadata:
 
 ```python
 "MY_COLLECTION_V1": {
-    "n_workers": 64,
     "attrs": {"history": "Icechunk v2 VDS for My Collection"},
 },
 ```
@@ -66,7 +65,6 @@ Use these fields when the defaults don't combine cleanly. Each one is an
 | `loadable_variables` | Variables should be read into memory, not kept virtual | SWOT: `num_lines`, `num_pixels` |
 | `combine_attrs` | Attributes differ between granules | SWOT: `"drop_conflicts"` |
 | `concat_dim` | Concatenating along something other than `time` | SWOT: `"granule"` |
-| `batch_size`, `memory_limit` | Large granules or memory pressure at generation | |
 
 ## Case 3: Special case needing code
 

@@ -19,7 +19,6 @@ COLLECTION_CONFIG = {
     "SMAP_RSS_L3_SSS_SMI_8DAY-RUNNINGMEAN_V6": {
         "data_vars": _SMAP_16_VAR,
         "preprocess": "expand-time-dim",
-        "n_workers": 64,
         "attrs": {
             "history": "Icechunk v2 VDS for SMAP RSS L3 SSS",
         },

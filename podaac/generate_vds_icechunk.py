@@ -43,6 +43,13 @@ from podaac.collection_config import (
     virtual_open_kwargs,
 )
 
+# Generation resources. Same for every collection; override per run with
+# --cpu-count / --memory-limit / --batch-size (or CPU_COUNT / MEMORY_LIMIT /
+# BATCH_SIZE when launching through wrapper.sh).
+DEFAULT_CPU_COUNT = 16
+DEFAULT_MEMORY_LIMIT = "12GB"
+DEFAULT_BATCH_SIZE = 48
+
 
 def setup_logging(debug=False):
     """Configure root logging."""
@@ -201,9 +208,9 @@ def main(
     output_bucket,
     debug=False,
     level_2_data=False,
-    cpu_count=None,
-    memory_limit=None,
-    batch_size=None,
+    cpu_count=DEFAULT_CPU_COUNT,
+    memory_limit=DEFAULT_MEMORY_LIMIT,
+    batch_size=DEFAULT_BATCH_SIZE,
     preprocess=None,
     data_vars=None,
     coords=None,
@@ -225,12 +232,6 @@ def main(
         coords = config["coords"]
     if sort_by is None and config["sort"]:
         sort_by = config["concat_dim"]
-    if cpu_count is None:
-        cpu_count = config["n_workers"]
-    if memory_limit is None:
-        memory_limit = config["memory_limit"]
-    if batch_size is None:
-        batch_size = config["batch_size"]
 
     preprocess_fn = PREPROCESS_FUNCTIONS.get(preprocess) if preprocess else None
     # Parser (drop_variables), loadable_variables and combine_attrs follow the
@@ -489,9 +490,9 @@ def cli():
         default=False,
         help="Indicate if processing level 2 data",
     )
-    parser.add_argument("--cpu-count", type=int, default=None, help="Number of Dask workers (default: from collection_config)")
-    parser.add_argument("--memory-limit", type=str, default=None, help="Memory limit per Dask worker (default: from collection_config)")
-    parser.add_argument("--batch-size", type=int, default=None, help="Batch size for processing (default: from collection_config)")
+    parser.add_argument("--cpu-count", type=int, default=DEFAULT_CPU_COUNT, help="Number of Dask workers (default: %(default)s)")
+    parser.add_argument("--memory-limit", type=str, default=DEFAULT_MEMORY_LIMIT, help="Memory limit per Dask worker (default: %(default)s)")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="Granules per mfdataset batch (default: %(default)s)")
     parser.add_argument(
         "--output-bucket",
         type=str,
