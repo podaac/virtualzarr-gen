@@ -11,3 +11,7 @@ ssm_cnm_publisher_principals_name = "/service/virtualzarr-gen/cnm-publisher-prin
 ssm_cnm_subscriber_principals_name = "/service/virtualzarr-gen/cnm-subscriber-principals"
 # Append writes the icechunk stores into the Cumulus public bucket (must also be in output_bucket for IAM).
 store_bucket = "podaac-ops-cumulus-public"
+
+# SSM parameter names (not secret values) for Earthdata credentials used by the append Lambda.
+ssm_edl_username_name = "generate-edl-username"
+ssm_edl_password_name = "generate-edl-password"

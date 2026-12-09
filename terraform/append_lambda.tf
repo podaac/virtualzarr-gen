@@ -8,8 +8,8 @@ resource "aws_sqs_queue" "append_granule" {
   name                        = "${local.resource_prefix}-append-granule.fifo"
   fifo_queue                  = true
   content_based_deduplication = true
-  visibility_timeout_seconds  = 900  # match Lambda timeout
-  message_retention_seconds   = 1209600  # 14 days
+  visibility_timeout_seconds  = 900     # match Lambda timeout
+  message_retention_seconds   = 1209600 # 14 days
   receive_wait_time_seconds   = 20
 
   tags = {
@@ -21,7 +21,7 @@ resource "aws_sqs_queue" "append_granule_dlq" {
   name                        = "${local.resource_prefix}-append-granule-dlq.fifo"
   fifo_queue                  = true
   content_based_deduplication = true
-  message_retention_seconds   = 1209600  # 14 days
+  message_retention_seconds   = 1209600 # 14 days
 
   tags = {
     Name = "${local.resource_prefix}-append-granule-dlq"
@@ -115,24 +115,23 @@ resource "aws_lambda_function" "append_granule" {
   timeout     = 900  # 15 minutes
   memory_size = 3008 # 3 GB
 
+  # Terraform owns the Lambda environment, so changes here are applied on deploy.
+  # Direct EDL creds (var.edl_*) are only added when set; otherwise the handler
+  # resolves credentials from the SSM parameters below.
   environment {
-    variables = {
-      STORE_BUCKET     = local.store_bucket
-      SSM_EDL_USERNAME = var.ssm_edl_username_name
-      SSM_EDL_PASSWORD = var.ssm_edl_password_name
-      SSM_EDL_TOKEN    = var.ssm_edl_token_name
-      # NOTE: EDL creds are currently set manually on the Lambda (EARTHDATA_*).
-      # Terraform owns this whole variables map, so a future `terraform apply`
-      # will REMOVE any manually-added EARTHDATA_* vars. To make them persist,
-      # wire var.edl_* here (see variables.tf) or switch to SSM params.
-    }
-  }
-
-  # Manual EARTHDATA_* env vars set outside terraform would otherwise be wiped
-  # on every apply; ignore env changes so they survive until we manage creds
-  # here properly.
-  lifecycle {
-    ignore_changes = [environment]
+    variables = merge(
+      {
+        STORE_BUCKET     = local.store_bucket
+        SSM_EDL_USERNAME = var.ssm_edl_username_name
+        SSM_EDL_PASSWORD = var.ssm_edl_password_name
+        SSM_EDL_TOKEN    = var.ssm_edl_token_name
+      },
+      var.edl_token != "" ? { EARTHDATA_TOKEN = var.edl_token } : {},
+      var.edl_username != "" && var.edl_password != "" ? {
+        EARTHDATA_USERNAME = var.edl_username
+        EARTHDATA_PASSWORD = var.edl_password
+      } : {},
+    )
   }
 
   vpc_config {
