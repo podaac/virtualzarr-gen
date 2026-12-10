@@ -9,10 +9,14 @@ properties the design relies on.
 Related code:
 - `terraform/cnm_transform_lambda.py` / `.tf`: owned SNS topic, inbox queue, transform Lambda
 - `terraform/append_lambda.tf`: SQS FIFO, DLQ, append Lambda, ECR image
+- `terraform/locals.tf`, `terraform/tfvars/{sit,uat,ops}.tfvars`: stage settings, including the store bucket
+- `terraform/scripts/connect_sit_to_ops.sh`: subscribes the SIT inbox queue to the OPS CNM-R topic
 - `icechunk_pipeline/append_lambda_handler.py`: the append Lambda (orchestration, failure handling)
 - `icechunk_pipeline/icechunk_append.py`: write planner (append / insert / in-place) and delete
 - `icechunk_pipeline/source_url_coord.py`: time → URL map read from the manifest, moved-granule retirement, derived per-step coords
-- `podaac/collection_config.py`: per-collection settings, store paths, granule identity/coord specs
+- `podaac/collection_config.py`: defaults and merge logic, store paths, bucket/host and URL helpers, spec lookups
+- `podaac/collections/`: per-collection settings (`standard.py`, `smap.py`, `neurost.py`, `swot_l2.py`) and version selection (`versioning.py`)
+- `podaac/generate_vds_icechunk.py`: the ECS generation pipeline that creates the stores append writes to
 - `tests/`: offline unit tests (`pytest`)
 
 ---
@@ -88,9 +92,9 @@ _append_to_store:
    2. read_store_coordinate  existing concat values (decode_times=False)
    3. build_write_plan       classify incoming values: present / new tail / new in the middle
    4. apply_write_plan       in-place write, append, or insert (see §3)
-   6. reconcile_granule_coords   derived per-step coords (SWOT orbit/cycle/ppass/filename)
-   7. session.commit("<mode> N new, M in-place[, K moved] granule(s) at <ts>")
-   8. open a read-only session and log the verified shape
+   5. reconcile_granule_coords   derived per-step coords (SWOT orbit/cycle/ppass/filename)
+   6. session.commit("<mode> N new, M in-place[, K moved] granule(s) at <ts>")
+   7. open a read-only session and log the verified shape
    (nothing to write and nothing retired → no commit)
 ```
 
@@ -124,14 +128,14 @@ both opened with `decode_times=False`.
 
 | Plan mode | Condition | What happens |
 |---|---|---|
-| `append` | every new value is after the store's maximum (or the store is empty) | `to_icechunk(append_dim=…)` of the sorted new block; first write creates the store |
+| `append` | every new value is after the store's maximum (or the store is empty) | `to_icechunk(append_dim=…)` of the sorted new block; the first write to a freshly created, empty repo creates the arrays |
 | `insert` | a new value falls before the maximum or into a gap | arrays are resized to the final length, existing chunks are relabelled to their new positions with `Session.reindex_array` (metadata only), the full sorted coordinate is written, then each granule is region-written into its slot |
 | `region-only` | every value is already present | each granule is rewritten in place by explicit integer index (idempotent overwrite) |
 
 Properties:
 - The axis is kept **sorted and monotonic** without pre-declaring the store's extent.
 - An insert moves no chunk payload. Cost is a manifest update, independent of store size.
-- Inserts need Icechunk ≥ 2.2 and a regular chunk grid with **chunk size 1 along the concat dimension**. Otherwise `NonRegularGridError` is raised before anything is mutated, and the message is dead-lettered.
+- Inserts need Icechunk ≥ 2.2 (the repo pins `icechunk==2.4.1` in `pyproject.toml`) and a regular chunk grid with **chunk size 1 along the concat dimension**. Otherwise `NonRegularGridError` is raised before anything is mutated, and the message is dead-lettered.
 - Duplicate coordinates within one incoming batch raise `ValueError`.
 - Present granules are placed by looking the value up in the axis, not with `region="auto"`, to avoid index-matching differences with floating-point time encodings.
 
@@ -191,7 +195,10 @@ planner.
 
 ## 6. Store paths
 
-Resolved as `s3://{STORE_BUCKET}/{prefix}`:
+Resolved as `s3://{STORE_BUCKET}/{prefix}`. `STORE_BUCKET` is set from the stage's
+`store_bucket` in `terraform/tfvars/*.tfvars` (falling back to the per-stage map in
+`terraform/locals.tf`): the Cumulus public bucket for UAT and OPS, the services
+cloud-optimizer bucket for SIT.
 
 ```
 virtual_collections/{collection}/{collection}.icechunk_v2.s3/
@@ -210,6 +217,7 @@ virtual_collections/{collection}/{collection}.icechunk_v2.https/
 - **Generation** is a separate ECS pipeline. Appending to a collection with no store fails and goes to the DLQ.
 - **Time-only identity by default.** A collection without `granule_identity` identifies a granule by its concat value alone. A reprocessed granule with the same time but new bytes is overwritten in place; with a different time and a different URL it is treated as a new granule.
 - **Inserts need a chunk-size-1 concat dimension.** Stores written another way cannot take out-of-order granules.
+- **One chunk per step for URL lookups.** The time → URL map is read from the manifest, so retirement and `granule_coords` need each step to be exactly one chunk along the concat dimension; `url_map_from_vds` raises otherwise.
 - **Retries are not instant.** A failed message is retried after 30 s, and a collection's FIFO group is blocked until its failing message is retried or dead-lettered.
 - **Operator tools** (compaction, audit, delete, redrive) are no longer part of this repo's deployed code; they live in the git-ignored `archive/` folder.
 
@@ -222,10 +230,10 @@ network):
 
 | File | Covers |
 |---|---|
-| `test_append_planner.py` | write planning, append / insert / in-place, delete |
+| `test_append_planner.py` | write planning (append / insert / in-place classification), URL dedupe |
 | `test_append_lambda_internals.py`, `test_append_handler_fallback.py` | handler grouping, failure classification, per-message retry |
-| `test_source_url_coord.py` | manifest URL map, moved-granule retirement, derived coords |
+| `test_source_url_coord.py` | manifest URL map (real local Icechunk repos), moved-granule retirement (deletion stubbed), derived coords |
 | `test_collection_config.py` | collection settings, identity/version specs |
-| `test_swot_l2_local.py` | local end-to-end build of the SWOT L2 recipe from synthetic files |
+| `test_swot_l2_local.py` | local end-to-end SWOT L2 run on a real Icechunk repo from synthetic files: generate, insert, redeliver, delete, reprocess |
 | `test_cnm_transform_lambda.py` | CNM-R parsing, filtering, URI conversion |
 | `test_generate_vds_icechunk.py` | generation entrypoint |

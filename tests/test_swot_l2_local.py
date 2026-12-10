@@ -6,7 +6,7 @@ SWOT_L2_LR_SSH_EXPERT_D collection config, the same way generation and append do
 Then it checks:
 
 * the `granule` coordinate is the granule start time (seconds since 2000-01-01),
-* orbit / cycle / ppass / filename are derived from source_url and decode,
+* orbit / cycle / ppass / filename are derived from each step's manifest URL and decode,
 * a tail append, an out-of-order insert and a re-delivery keep the axis sorted,
   each derived coordinate stays aligned with its granule, and the virtual data
   still reads back from the right file.
