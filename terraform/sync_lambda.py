@@ -41,7 +41,7 @@ def handler(event, context):
     if mode in ["upload_folder", "delete_folder"]:
         if not folder:
             return {"statusCode": 400, "body": f"Missing 'folder' for {mode} mode"}
-        
+
         # Safely append the folder to the prefixes
         source_prefix = f"{source_prefix.rstrip('/')}/{folder}/"
         dest_prefix = f"{dest_prefix.rstrip('/')}/{folder}/"
@@ -49,11 +49,11 @@ def handler(event, context):
     if mode in ["copy", "upload_folder"]:
         ignore_is_same = event.get("ignore_is_same", False)
         copied, skipped, _ = _process_copy(source_bucket, source_prefix, dest_bucket, dest_prefix, ignore_is_same=ignore_is_same)
-        
+
     elif mode == "sync":
         copied, skipped, src_keys = _process_copy(source_bucket, source_prefix, dest_bucket, dest_prefix)
         deleted = _sync_deletes(dest_bucket, dest_prefix, src_keys)
-        
+
     elif mode == "delete_folder":
         deleted = _batch_delete(dest_bucket, dest_prefix)
     else:
@@ -80,7 +80,7 @@ def _process_copy(source_bucket, source_prefix, dest_bucket, dest_prefix, ignore
     copied = 0
     skipped = 0
     expected_dest_keys = set()
-    
+
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=source_bucket, Prefix=source_prefix):
         for obj in page.get("Contents", []):
@@ -99,14 +99,14 @@ def _process_copy(source_bucket, source_prefix, dest_bucket, dest_prefix, ignore
             print(f"Copied s3://{source_bucket}/{source_key} -> s3://{dest_bucket}/{dest_key}")
             copy_object(source_bucket, source_key, dest_bucket, dest_key)
             copied += 1
-            
+
     return copied, skipped, expected_dest_keys
 
 
 def _sync_deletes(dest_bucket, dest_prefix, valid_keys):
     """Finds files in destination that aren't in the valid_keys set and deletes them in bulk."""
     keys_to_delete = []
-    
+
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=dest_bucket, Prefix=dest_prefix):
         for obj in page.get("Contents", []):
@@ -121,7 +121,7 @@ def _sync_deletes(dest_bucket, dest_prefix, valid_keys):
 def _batch_delete(bucket, prefix):
     """Gathers all objects under a prefix and deletes them in bulk."""
     keys_to_delete = []
-    
+
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
@@ -135,7 +135,7 @@ def _execute_batch_delete(bucket, objects_to_delete):
     """Helper to perform the actual S3 batch delete operation."""
     if not objects_to_delete:
         return 0
-        
+
     # Note: S3 delete_objects has a limit of 1000 keys per request.
     # The current implementation assumes fewer than 1000 items to delete at a time.
     print(f"Deleting {len(objects_to_delete)} objects from {bucket}")
@@ -152,21 +152,20 @@ def object_is_same(source_bucket, source_key, dest_bucket, dest_key):
         src = s3.head_object(Bucket=source_bucket, Key=source_key)
         dst = s3.head_object(Bucket=dest_bucket, Key=dest_key)
 
-        if src["ContentLength"] != dst["ContentLength"]: 
+        if src["ContentLength"] != dst["ContentLength"]:
             return False
-            
+
         src_etag = src.get("ETag")
         dst_etag = dst.get("ETag")
-        
+
         dst_meta_source_etag = dst.get("Metadata", {}).get("source-etag")
-        
+
         if dst_meta_source_etag:
-            if src_etag != dst_meta_source_etag: 
+            if src_etag != dst_meta_source_etag:
                 return False
-        else:
-            if src_etag != dst_etag: 
-                return False
-                
+        elif src_etag != dst_etag:
+            return False
+
         return True
 
     except ClientError as e:
@@ -178,10 +177,10 @@ def object_is_same(source_bucket, source_key, dest_bucket, dest_key):
 def copy_object(source_bucket, source_key, dest_bucket, dest_key):
     """Copy object from source to destination and stamp the source ETag into custom metadata"""
     source_head = s3.head_object(Bucket=source_bucket, Key=source_key)
-    
+
     metadata = source_head.get("Metadata", {})
     metadata["source-etag"] = source_head.get("ETag")
-    
+
     copy_args = {
         "Bucket": dest_bucket,
         "Key": dest_key,
@@ -190,11 +189,9 @@ def copy_object(source_bucket, source_key, dest_bucket, dest_key):
         "MetadataDirective": "REPLACE", # Tells S3 we are writing new metadata
         "Metadata": metadata
     }
-    
-    if "ContentType" in source_head: copy_args["ContentType"] = source_head["ContentType"]
-    if "CacheControl" in source_head: copy_args["CacheControl"] = source_head["CacheControl"]
-    if "ContentDisposition" in source_head: copy_args["ContentDisposition"] = source_head["ContentDisposition"]
-    if "ContentEncoding" in source_head: copy_args["ContentEncoding"] = source_head["ContentEncoding"]
-    if "ContentLanguage" in source_head: copy_args["ContentLanguage"] = source_head["ContentLanguage"]
-    
+
+    for key in ("ContentType", "CacheControl", "ContentDisposition", "ContentEncoding", "ContentLanguage"):
+        if key in source_head:
+            copy_args[key] = source_head[key]
+
     s3.copy_object(**copy_args)

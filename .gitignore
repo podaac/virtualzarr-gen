@@ -4,3 +4,9 @@
 .python-version
 .DS_Store
 .venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Archived / non-production files (maintenance scripts, notebooks, manual tests)
+archive/

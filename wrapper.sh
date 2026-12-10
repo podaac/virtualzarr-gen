@@ -1,27 +1,6 @@
 #!/bin/bash
 set -euo pipefail  # Exit on error, undefined variables, pipe failures
 
-# Helper function to sync output files to S3
-sync_to_s3() {
-  aws s3 sync . "s3://$OUTPUT_BUCKET/virtual_collections/$COLLECTION/" \
-    --exclude "*" --include "*virtual*.json" || echo "Primary bucket not found, skipping..."
-
-  if [[ -n "${STAGING_BUCKET}" ]]; then
-    aws s3 sync . "s3://${STAGING_BUCKET}/virtual_collections/${COLLECTION}/" \
-      --exclude "*" --include "*virtual*.json" || echo "Staging bucket not found, skipping..."
-  fi
-}
-
-# Helper function to translate S3 JSON files to HTTPS JSON files
-translate_all_s3_to_https() {
-  for s3file in *_virtual_s3*.json; do
-    if [[ -f "$s3file" ]]; then
-      httpsfile="${s3file/_virtual_s3.json/_virtual_https.json}"
-      translate-s3-https "$s3file" "$httpsfile"
-    fi
-  done
-}
-
 # Environment Variables must be passed into the docker run command
 [[ -z "${START_DATE}" ]] && startDate='' || startDate="${START_DATE}"
 [[ -z "${END_DATE}" ]] && endDate='' || endDate="${END_DATE}"
@@ -29,12 +8,15 @@ translate_all_s3_to_https() {
 [[ -z "${MEMORY_LIMIT}" ]] && memoryLimit="12GB" || memoryLimit="${MEMORY_LIMIT}"
 [[ -z "${BATCH_SIZE}" ]] && batchSize=48 || batchSize="${BATCH_SIZE}"
 
-# Retrieve EDL credentials from AWS SSM
-edl_username=$(aws ssm get-parameter --with-decryption --name "$SSM_EDL_USERNAME" | jq .Parameter.Value --raw-output) || {
+# Retrieve EDL credentials from AWS SSM (boto3 from the venv; no aws cli / jq in the image)
+get_ssm_param() {
+  python -c 'import sys, boto3; print(boto3.client("ssm").get_parameter(Name=sys.argv[1], WithDecryption=True)["Parameter"]["Value"])' "$1"
+}
+edl_username=$(get_ssm_param "$SSM_EDL_USERNAME") || {
   echo "Failed to retrieve EDL username" >&2
   exit 1
 }
-edl_password=$(aws ssm get-parameter --with-decryption --name "$SSM_EDL_PASSWORD" | jq .Parameter.Value --raw-output) || {
+edl_password=$(get_ssm_param "$SSM_EDL_PASSWORD") || {
   echo "Failed to retrieve EDL password" >&2
   exit 1
 }
@@ -63,10 +45,5 @@ if [[ -n "$endDate" ]]; then
   cmd_args+=(--end-date "$endDate")
 fi
 
-generate-vds-s3 "${cmd_args[@]}"
-
-sync_to_s3
-
-translate_all_s3_to_https
-
-sync_to_s3
+# OUTPUT_BUCKET is set per-stage by the ECS task definition; the CLI reads it from the environment.
+exec generate-vds-icechunk "${cmd_args[@]}"
