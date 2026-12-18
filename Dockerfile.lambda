@@ -1,0 +1,52 @@
+# Append Lambda image on the AWS-provided Python base (Amazon Linux 2023).
+#
+# Why not python:3.12-slim (see Dockerfile `lambda` target): AWS patches the
+# packages in this base, so every open HIGH/CRITICAL finding has a fix and the
+# `dnf upgrade` below clears them. Debian leaves most of its findings unpatched.
+# The base also ships the Lambda runtime interface client, so awslambdaric is
+# not installed here.
+#
+# Build (same flags the deploy uses):
+#   docker build --platform linux/amd64 --provenance=false --sbom=false \
+#     -f Dockerfile.lambda -t <repo>:<tag> .
+
+ARG PYTHON_BASE=public.ecr.aws/lambda/python:3.12
+
+# --- Builder: resolve and install dependencies on the same OS/Python as runtime ---
+FROM ${PYTHON_BASE} AS builder
+
+WORKDIR /build
+
+RUN pip install --no-cache-dir "poetry==2.3.3"
+ENV POETRY_VIRTUALENVS_CREATE=false \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
+RUN python -m venv /opt/venv
+
+# Third-party dependencies only (cached layer; invalidated by lock changes).
+# The project code is copied into the image separately below.
+COPY pyproject.toml poetry.lock ./
+RUN poetry install --no-interaction --no-ansi --without dev --no-root
+
+# pip is not needed at runtime; the venv's copy carries open CVEs.
+RUN /opt/venv/bin/python -m pip uninstall -y pip
+
+# --- Runtime ---
+FROM ${PYTHON_BASE}
+
+# Patch OS packages the base image hasn't updated yet (dnf needs --releasever),
+# and drop the base Python's pip, which carries the same open CVEs.
+RUN dnf --releasever=latest upgrade -y && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum && \
+    python -m pip uninstall -y pip
+
+# The runtime runs the base image's own /var/lang python (same 3.12 minor as the
+# builder), so the venv's site-packages are put on its path directly.
+COPY --from=builder /opt/venv/lib/python3.12/site-packages /opt/venv-site-packages
+ENV PYTHONPATH=/opt/venv-site-packages
+
+COPY podaac ${LAMBDA_TASK_ROOT}/podaac
+COPY icechunk_pipeline ${LAMBDA_TASK_ROOT}/icechunk_pipeline
+
+CMD ["icechunk_pipeline.append_lambda_handler.handler"]

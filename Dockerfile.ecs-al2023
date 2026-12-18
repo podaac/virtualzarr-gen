@@ -1,0 +1,59 @@
+# Generation (ECS) image on the AWS-provided Python base (Amazon Linux 2023).
+#
+# Same job as the `ecs` target in Dockerfile (wrapper.sh -> generate-vds-icechunk),
+# but on a base AWS patches: every open HIGH/CRITICAL finding there has a fix, and
+# the `dnf upgrade` below clears them. The Debian slim base leaves 17 unpatched.
+# The base is a Lambda image; its Lambda entrypoint is replaced here, so the
+# runtime client is simply unused under ECS.
+#
+# Build:
+#   docker build --platform linux/amd64 -f Dockerfile.ecs-al2023 -t <repo>:<tag> .
+
+ARG PYTHON_BASE=public.ecr.aws/lambda/python:3.12
+
+# --- Builder: resolve and install dependencies into /opt/venv ---
+FROM ${PYTHON_BASE} AS builder
+
+WORKDIR /opt/cloud-optimized
+
+RUN pip install --no-cache-dir "poetry==2.3.3"
+ENV POETRY_VIRTUALENVS_CREATE=false \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
+RUN python -m venv /opt/venv
+
+# Third-party dependencies first (cached layer; only invalidated by lock changes)
+COPY pyproject.toml poetry.lock ./
+RUN poetry install --no-interaction --no-ansi --without dev --no-root
+
+# Project code (installed so the generate-vds-icechunk command exists)
+COPY podaac ./podaac
+COPY icechunk_pipeline ./icechunk_pipeline
+RUN poetry install --no-interaction --no-ansi --without dev
+
+# pip is not needed at runtime; the venv's copy carries open CVEs.
+RUN /opt/venv/bin/python -m pip uninstall -y pip
+
+# --- Runtime ---
+FROM ${PYTHON_BASE}
+
+WORKDIR /opt/cloud-optimized
+
+# Patch OS packages the base image hasn't updated yet (dnf needs --releasever),
+# and drop the base Python's pip, which carries the same open CVEs.
+RUN dnf --releasever=latest upgrade -y && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum && \
+    python -m pip uninstall -y pip
+
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Same builder base, so the venv's interpreter symlinks resolve identically.
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /opt/cloud-optimized/podaac ./podaac
+COPY --from=builder /opt/cloud-optimized/icechunk_pipeline ./icechunk_pipeline
+COPY wrapper.sh ./
+RUN chmod 755 wrapper.sh
+
+ENTRYPOINT ["/opt/cloud-optimized/wrapper.sh"]
+CMD []
