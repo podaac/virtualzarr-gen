@@ -36,6 +36,20 @@ WORKDIR /opt/cloud-optimized
 
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
+# Remove OS packages the app never uses (mount/login/account tools, util-linux,
+# perl, ncurses CLI tools). Debian has published no fix for most of their open
+# HIGH/CRITICAL CVEs, so `apt-get upgrade` cannot clear them; removing them can.
+# They are not needed at runtime: the images only run python (and bash for ECS).
+# Purged with --force-* because several are marked Essential or Protected; apt/dpkg
+# are not used after this point. (_tkinter is skipped below: it has no Tk libs in
+# the stock slim image either.) Each target below re-checks that nothing the venv
+# or Python links against went missing, so a bad removal fails the build.
+RUN dpkg --purge --force-depends --force-remove-essential --force-remove-protected \
+        bsdutils mount util-linux login login.defs passwd \
+        liblastlog2-2 libmount1 libblkid1 libsmartcols1 \
+        ncurses-bin perl-base \
+    && rm -rf /var/lib/dpkg/info/*.postrm /var/cache/apt /var/lib/apt/lists/*
+
 ENV PATH="/opt/venv/bin:$PATH"
 
 # --- ECS target (default) ---
@@ -46,6 +60,12 @@ COPY --from=builder /opt/cloud-optimized/podaac ./podaac
 COPY --from=builder /opt/cloud-optimized/icechunk_pipeline ./icechunk_pipeline
 COPY wrapper.sh ./
 RUN chmod 755 wrapper.sh
+
+# Fail the build if anything installed (Python, the venv's compiled extensions)
+# links against a shared library that the package removal above took away.
+RUN missing="$(find /usr/local /opt/venv -type f ! -name '_tkinter*' \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \) \
+        -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u)"; \
+    if [ -n "$missing" ]; then echo "Missing shared libraries:" >&2; echo "$missing" >&2; exit 1; fi
 
 ENTRYPOINT ["/opt/cloud-optimized/wrapper.sh"]
 
@@ -61,6 +81,12 @@ FROM runtime AS lambda
 COPY --from=builder /opt/venv-lambda /opt/venv
 COPY --from=builder /opt/cloud-optimized/podaac ./podaac
 COPY --from=builder /opt/cloud-optimized/icechunk_pipeline ./icechunk_pipeline
+
+# Fail the build if anything installed (Python, the venv's compiled extensions)
+# links against a shared library that the package removal above took away.
+RUN missing="$(find /usr/local /opt/venv -type f ! -name '_tkinter*' \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \) \
+        -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u)"; \
+    if [ -n "$missing" ]; then echo "Missing shared libraries:" >&2; echo "$missing" >&2; exit 1; fi
 
 ENTRYPOINT ["/opt/venv/bin/python", "-m", "awslambdaric"]
 CMD ["icechunk_pipeline.append_lambda_handler.handler"]

@@ -170,19 +170,19 @@ Maintenance and operator scripts (append/compact/audit/delete CLIs, e2e tests,
 DLQ redrive) are not part of the deployed code; they are kept in the git-ignored
 `archive/` folder.
 
-## Docker Build Targets
+## Docker images
 
-The Dockerfile uses multi-stage builds with two targets:
+Both images are built on the AWS-provided Python base (`public.ecr.aws/lambda/python:3.12`, Amazon Linux 2023) and run `dnf upgrade` at build time. AWS patches the packages in this base, so a scan reports no open vulnerabilities, where Debian-based Python images leave many unpatched. `pip` is removed from the final images.
 
 ```bash
-# ECS target (generation)
-docker build --target ecs -t virtualzarr-gen:ecs .
+# Generation (ECS): wrapper.sh -> generate-vds-icechunk
+docker build --platform linux/amd64 -f Dockerfile.ecs-al2023 -t virtualzarr-gen:ecs .
 
-# Lambda target (append handler)
-docker build --target lambda -t virtualzarr-gen:lambda .
+# Append handler (Lambda)
+docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.lambda -t virtualzarr-gen:lambda .
 ```
 
-The Lambda target uses its own venv (`/opt/venv`, built with the optional `lambda` group for `awslambdaric`) and sets the handler to `icechunk_pipeline.append_lambda_handler.handler`.
+The Lambda image uses the base image's built-in runtime client (no `awslambdaric` install) and sets the handler to `icechunk_pipeline.append_lambda_handler.handler`. The ECS image replaces the Lambda entrypoint with `wrapper.sh`. The original Debian-based `Dockerfile` is kept as a fallback; it is no longer used by CI or Terraform.
 
 ## Collection Configuration
 
@@ -245,7 +245,7 @@ Settings live in `podaac/collection_config.py` (`COLLECTION_CONFIG`, merged over
 
 ```bash
 # Build the Lambda image
-docker build --target lambda -t append-lambda:latest .
+docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.lambda -t append-lambda:latest .
 
 # Tag and push to ECR
 aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin <account>.dkr.ecr.us-west-2.amazonaws.com
