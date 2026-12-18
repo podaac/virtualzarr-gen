@@ -1,9 +1,10 @@
-import boto3
-from botocore.exceptions import ClientError
-import pandas as pd
 from datetime import datetime, timezone
-from openpyxl.utils import get_column_letter
+
+import boto3
+import pandas as pd
+from botocore.exceptions import ClientError
 from openpyxl.styles import Alignment
+from openpyxl.utils import get_column_letter
 
 s3 = boto3.client("s3")
 
@@ -39,7 +40,7 @@ def create_xlxs(results, file_name):
         col_letter = get_column_letter(i)
         column_len = max(len(str(col)), 15)  # Ensure headers aren't cut off
         worksheet.column_dimensions[col_letter].width = column_len + 2
-        
+
         # Optional: Center the ✅ and ❌ for better visuals
         for cell in worksheet[col_letter]:
             cell.alignment = Alignment(horizontal='center')
@@ -65,7 +66,7 @@ def lambda_handler(event, context):
         "podaac-ops-services-cloud-optimizer",
         "podaac-uat-cumulus-public",
         "podaac-ops-cumulus-public"
-    ]    
+    ]
     prefix = event.get("prefix", DEFAULT_PREFIX)
     output_bucket = event.get("output_bucket", DEFAULT_OUTPUT_BUCKET)
     output_prefix = event.get("output_prefix", DEFAULT_OUTPUT_PREFIX)
