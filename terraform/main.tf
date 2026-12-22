@@ -193,22 +193,6 @@ resource "aws_iam_role" "app_task_exec" {
     })
   }
 
-  inline_policy {
-    name = "allow-invoke-lambda"
-
-    policy = jsonencode({
-      Version = "2012-10-17"
-      Statement = [
-        {
-          Sid    = "InvokeS3SyncLambda"
-          Effect = "Allow"
-          Action = "lambda:InvokeFunction"
-          Resource = "arn:aws:lambda:${var.region}:${data.aws_caller_identity.current.account_id}:function:virtualizarr-${var.stage}-s3-bucket-sync"
-        }
-      ]
-    })
-  }
-
 }
 
 /*

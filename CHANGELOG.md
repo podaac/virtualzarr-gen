@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replaced flake8 and pylint with ruff; applied ruff auto-fixes and minor cleanups in `icechunk_append.py` and `terraform/sync_lambda.py`
 ### Deprecated 
 ### Removed
+- S3 sync Lambda (`terraform/sync_lambda.py` / `.tf`) and the ECS task role permission to invoke it: generation and append write directly to each stage's store bucket. The `lambda_logging` policy it defined moved to `terraform/list_lambda.tf`, since the list Lambda shares the role
 - Removed `.flake8`, `.pylintrc`, `requirements.txt`, the legacy generators (`generate_vds_s3*.py`, `s3_to_https.py`) and the old notebooks
 - Moved non-production files into the git-ignored `archive/` folder: maintenance CLIs (`append_granules`, `sqs_append_granules`, `audit_store`, `compact_store`, `delete_granules`, `backfill_source_urls`, `demo_append_stages`, `vz2_icechunk2_OSTIA`), operator scripts (`trigger_task.py`, `redrive_dlq_cross_account.py`), demo notebooks and the manual e2e/perf tests
 ### Fixed

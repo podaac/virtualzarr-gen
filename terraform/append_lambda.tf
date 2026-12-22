@@ -81,7 +81,7 @@ resource "null_resource" "append_lambda_image" {
   depends_on = [aws_ecr_repository.append_lambda]
 
   triggers = {
-    dockerfile_hash = filesha256("${path.module}/../Dockerfile")
+    dockerfile_hash = filesha256("${path.module}/../Dockerfile.lambda")
     handler_hash    = filesha256("${path.module}/../icechunk_pipeline/append_lambda_handler.py")
     append_hash     = filesha256("${path.module}/../icechunk_pipeline/icechunk_append.py")
     source_url_hash = filesha256("${path.module}/../icechunk_pipeline/source_url_coord.py")
@@ -96,7 +96,7 @@ resource "null_resource" "append_lambda_image" {
       aws ecr get-login-password --region ${var.region} | \
         docker login --username AWS --password-stdin ${aws_ecr_repository.append_lambda.repository_url}
 
-      docker build --platform linux/amd64 --provenance=false --sbom=false --target lambda -t ${aws_ecr_repository.append_lambda.repository_url}:${var.app_version} .
+      docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.lambda -t ${aws_ecr_repository.append_lambda.repository_url}:${var.app_version} .
 
       docker push ${aws_ecr_repository.append_lambda.repository_url}:${var.app_version}
     EOT
