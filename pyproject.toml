@@ -1,6 +1,6 @@
 [project]
 name = "virtualizarr-gen"
-version = "1.0.0rc2"
+version = "1.0.0rc3"
 description = "Generate and maintain Icechunk virtual Zarr stores for Earthdata collections."
 authors = [{ name = "podaac-tva", email = "podaac-tva@jpl.nasa.gov" }]
 requires-python = ">=3.12,<3.13"
