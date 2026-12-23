@@ -18,3 +18,24 @@ resource "aws_lambda_function" "s3_list" {
   filename         = data.archive_file.list_lambda_zip.output_path
   source_code_hash = data.archive_file.list_lambda_zip.output_base64sha256
 }
+
+# CloudWatch Logs for the Lambdas running as the shared app_task_exec role
+# (formerly defined alongside the removed S3 sync Lambda).
+resource "aws_iam_role_policy" "lambda_logging" {
+  role = aws_iam_role.app_task_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "arn:aws:logs:*:*:*"
+      }
+    ]
+  })
+}

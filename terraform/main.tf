@@ -62,7 +62,7 @@ resource "aws_ecs_task_definition" "app" {
         { "name": "LOADABLE_VARS", "value": "" },
         { "name": "COLLECTION", "value": "" },
         { "name": "END_DATE", "value": "" },
-        { "name": "OUTPUT_BUCKET", "value": "" },
+        { "name": "OUTPUT_BUCKET", "value": local.store_bucket },
         { "name": "START_DATE", "value": "" },
         { "name": "SSM_EDL_USERNAME", "value": "" },
         { "name": "SSM_EDL_PASSWORD", "value": "" },
@@ -193,22 +193,6 @@ resource "aws_iam_role" "app_task_exec" {
     })
   }
 
-  inline_policy {
-    name = "allow-invoke-lambda"
-
-    policy = jsonencode({
-      Version = "2012-10-17"
-      Statement = [
-        {
-          Sid    = "InvokeS3SyncLambda"
-          Effect = "Allow"
-          Action = "lambda:InvokeFunction"
-          Resource = "arn:aws:lambda:${var.region}:${data.aws_caller_identity.current.account_id}:function:virtualizarr-${var.stage}-s3-bucket-sync"
-        }
-      ]
-    })
-  }
-
 }
 
 /*
@@ -251,7 +235,7 @@ resource "aws_autoscaling_group" "app-ag" {
   name                   = "${local.resource_prefix}-app-asg"
   vpc_zone_identifier    = [for subnet in data.aws_subnet.private_application_subnet: subnet.id]
   desired_capacity       = 0
-  max_size               = 2
+  max_size               = 1
   min_size               = 0
   protect_from_scale_in  = false
 
@@ -264,6 +248,14 @@ resource "aws_autoscaling_group" "app-ag" {
     key                 = "AmazonECSManaged"
     value               = true
     propagate_at_launch = true
+  }
+
+  # ECS managed scaling owns the instance count (0 when idle, 1 while a task
+  # runs). Without this, any `terraform apply` while an instance exists resets
+  # desired_capacity to 0 and terminates it, killing (exit 137) a running task
+  # or one just placed on the dying instance.
+  lifecycle {
+    ignore_changes = [desired_capacity]
   }
 }
 
