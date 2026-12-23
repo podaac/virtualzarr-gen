@@ -132,37 +132,37 @@ SEARCHES = {
     "SWOT_L2_LR_SSH_Basic_2.0": [
         {
             "short_name": "SWOT_L2_LR_SSH_Basic_2.0",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PGC*.nc",
+            "granule_name": "SWOT_L2_LR_SSH_Basic*PGC*",
             "temporal": ("2023-07-26", "2024-01-24"),
         },
         {
             "short_name": "SWOT_L2_LR_SSH_Basic_2.0",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PIC*.nc",
+            "granule_name": "SWOT_L2_LR_SSH_Basic*PIC*",
             "temporal": ("2024-01-25", "2025-05-03"),
         },
     ],
     "SWOT_L2_LR_SSH_Basic_D": [
         {
             "short_name": "SWOT_L2_LR_SSH_Basic_D",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PGD*.nc",
+            "granule_name": "SWOT_L2_LR_SSH_Basic*PGD*",
             "temporal": ("2023-07-26", "2025-04-08"),
         },
         {
             "short_name": "SWOT_L2_LR_SSH_Basic_D",
-            "granule_name": "SWOT_L2_LR_SSH_Basic*PID*.nc",
-            "temporal": ("2025-05-06", "2027-01-01"),
+            "granule_name": "SWOT_L2_LR_SSH_Basic*PID*",
+            "temporal": ("2025-05-06", "2099-01-01"),
         },
     ],
     "SWOT_L2_LR_SSH_EXPERT_D": [
         {
             "short_name": "SWOT_L2_LR_SSH_EXPERT_D",
-            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PGD*.nc",
+            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PGD*",
             "temporal": ("2023-07-26", "2025-04-08"),
         },
         {
             "short_name": "SWOT_L2_LR_SSH_EXPERT_D",
-            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PID*.nc",
-            "temporal": ("2025-05-06", "2027-01-01"),
+            "granule_name": "SWOT_L2_LR_SSH_EXPERT*PID*",
+            "temporal": ("2025-05-06", "2099-01-01"),
         },
     ],
 }

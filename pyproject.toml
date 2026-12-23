@@ -8,11 +8,11 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "virtualizarr==2.8.0",
     "zarr==3.4.2",
-    "xarray==2026.9.0",
+    "xarray==2026.12.0",
     "obstore==0.12.1",
     "dask[complete]==2026.11.0",
     "fsspec==2026.9.0",
-    "icechunk==2.4.1",
+    "icechunk==2.6.0",
     "earthaccess==1.0.0",
     "h5py==3.16.0",
     "boto3",
@@ -29,7 +29,7 @@ packages = [
 
 [tool.poetry.group.dev.dependencies]
 pytest = "*"
-ruff = "^0.8"
+ruff = ">=0.17"
 
 # Runtime for the append Lambda container image (Dockerfile `lambda` target).
 [tool.poetry.group.lambda]
@@ -46,7 +46,10 @@ extend-exclude = ["archive"]
 [tool.ruff.lint]
 # pyflakes, pycodestyle, isort, bugbear, pylint-equivalent rules
 select = ["E", "W", "F", "I", "B", "PL"]
-ignore = ["PLW0603", "PLR0913", "PLR0912", "PLR0915", "PLR2004"]
+# PLR0917/PLC0415 (new in ruff 0.17): positional-arg counts mirror the already
+# ignored PLR0913, and the function-level imports are deliberate (import-light
+# modules, avoiding import cycles).
+ignore = ["PLW0603", "PLR0913", "PLR0912", "PLR0915", "PLR0917", "PLR2004", "PLC0415"]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

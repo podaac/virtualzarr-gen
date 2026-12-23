@@ -73,7 +73,7 @@ def env(monkeypatch):
             raise RuntimeError("temporary S3 error")
 
     monkeypatch.setattr(handler_module, "append_to_collection", fake_append)
-    monkeypatch.setattr(handler_module, "login_earthdata", lambda: object())
+    monkeypatch.setattr(handler_module, "login_earthdata", object)
     monkeypatch.setattr(handler_module, "STORE_BUCKET", "bucket")
     monkeypatch.setattr(handler_module, "_sqs_client", sqs)
     monkeypatch.setattr(handler_module, "_dlq_urls", {})

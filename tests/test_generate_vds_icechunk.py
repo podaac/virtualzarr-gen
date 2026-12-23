@@ -86,14 +86,14 @@ def test_swot_runs_both_its_special_queries_over_the_full_record(searches):
     results = gen.search_granules("SWOT_L2_LR_SSH_EXPERT_D", None)
     assert len(searches) == 2 and results == ["granule-1", "granule-2"]
     assert {c["granule_name"] for c in searches} == {
-        "SWOT_L2_LR_SSH_EXPERT*PGD*.nc", "SWOT_L2_LR_SSH_EXPERT*PID*.nc"}
+        "SWOT_L2_LR_SSH_EXPERT*PGD*", "SWOT_L2_LR_SSH_EXPERT*PID*"}
     assert all(c["short_name"] == "SWOT_L2_LR_SSH_EXPERT_D" for c in searches)
 
 
 def test_swot_dates_narrow_the_special_queries_and_skip_the_ones_outside(searches):
     gen.search_granules("SWOT_L2_LR_SSH_EXPERT_D", ("2025-05-10", "2025-05-11"))
     assert len(searches) == 1  # the PGD range ends 2025-04-08
-    assert searches[0]["granule_name"] == "SWOT_L2_LR_SSH_EXPERT*PID*.nc"
+    assert searches[0]["granule_name"] == "SWOT_L2_LR_SSH_EXPERT*PID*"
     assert searches[0]["temporal"] == ("2025-05-10T00:00:00", "2025-05-11T00:00:00")
 
 
