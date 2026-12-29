@@ -6,8 +6,8 @@ authors = [{ name = "podaac-tva", email = "podaac-tva@jpl.nasa.gov" }]
 requires-python = ">=3.12,<3.13"
 
 dependencies = [
-    "virtualizarr==2.8.0",
-    "zarr==3.4.2",
+    "virtualizarr==2.9.0",
+    "zarr==3.5.0",
     "xarray==2026.12.0",
     "obstore==0.12.1",
     "dask[complete]==2026.11.0",
